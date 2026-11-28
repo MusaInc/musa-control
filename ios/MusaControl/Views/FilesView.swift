@@ -192,22 +192,7 @@ struct FileBrowser: View {
                                         files.restoreTick += 1; onOpen()
                                     }
                                     Button("Copy entire file") { copyFiles([path]) }
-                                    let matchingAgents = app.agents.filter { $0.project == projectId && $0.controllable && $0.isLive }
-                if !matchingAgents.isEmpty {
-                    Menu("Add file to agent message") {
-                        ForEach(matchingAgents) { agent in
-                            Button(agent.title) { app.draftFileContext(for: agent, path: path) }
-                        }
-                    }
-                    if mode == "edit", !selectedText.isEmpty {
-                        Menu("Add selection to agent message") {
-                            ForEach(matchingAgents) { agent in
-                                Button(agent.title) { app.draftFileContext(for: agent, path: path, selectedText: selectedText) }
-                            }
-                        }
-                    }
-                }
-                Button("Copy path") { UIPasteboard.general.string = path }
+                                    Button("Copy path") { UIPasteboard.general.string = path }
                                     Button("Copy matching lines") {
                                         UIPasteboard.general.string = results.filter { $0.path == path }.map { "\($0.path):\($0.line ?? 0): \($0.text ?? "")" }.joined(separator: "\n")
                                     }
@@ -615,6 +600,7 @@ struct FileViewerPanel: View {
                     if let next = files.tabs[projectId]?.last { files.open(project: projectId, path: next) }
                     else { files.close(project: projectId) }
                 }.keyboardShortcut("w", modifiers: .command)
+                agentContextMenu(path)
                 Button("Copy path") { UIPasteboard.general.string = path }
                 Button("Copy filename") { UIPasteboard.general.string = (path as NSString).lastPathComponent }
                 Button("Copy with filename") { UIPasteboard.general.string = path + "\n\n" + text }
@@ -628,6 +614,24 @@ struct FileViewerPanel: View {
                 .buttonStyle(.plain).disabled(!dirty).keyboardShortcut("s", modifiers: .command)
         }
         .padding(.horizontal, 10).frame(height: 38).background(Theme.raised)
+    }
+
+    @ViewBuilder private func agentContextMenu(_ path: String) -> some View {
+        let agents = app.agents.filter { $0.project == projectId && $0.controllable && $0.isLive }
+        if !agents.isEmpty {
+            Menu("Add file to agent message") {
+                ForEach(agents) { agent in
+                    Button(agent.title) { app.draftFileContext(for: agent, path: path) }
+                }
+            }
+            if mode == "edit", !selectedText.isEmpty {
+                Menu("Add selection to agent message") {
+                    ForEach(agents) { agent in
+                        Button(agent.title) { app.draftFileContext(for: agent, path: path, selectedText: selectedText) }
+                    }
+                }
+            }
+        }
     }
 
     func navigateMatch(_ direction: Int) {
