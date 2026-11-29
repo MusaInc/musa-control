@@ -103,7 +103,8 @@ final class AppModel {
     var streamingCommandOutput: [String: String] = [:] // sessionId → live command stdout buffer
     var automationRunning = 0
     var automationAvailable = false
-    var liveWorkAvailable = false
+    private var gatewayOffersLiveWork = false
+    var liveWorkAvailable: Bool { gatewayOffersLiveWork || activeMachine?.isPersonal == true }
     var eventTick = 0                          // bumps on every live event
     var banner: TimelineEvent?
 
@@ -184,6 +185,7 @@ final class AppModel {
         if fx, let i = args.firstIndex(of: "-project"), i + 1 < args.count { workspace.open(project: args[i + 1]); filesProject = args[i + 1] }
         if fx, let i = args.firstIndex(of: "-section"), i + 1 < args.count, let s = AppSection(rawValue: args[i + 1]) { section = s }
         if fx, let i = args.firstIndex(of: "-sheet"), i + 1 < args.count { sheet = AppSheet(rawValue: args[i + 1]) }
+        if fx && args.contains("-live-work") { showLiveWorkSheet = true }
         if fx, let i = args.firstIndex(of: "-preset"), i + 1 < args.count, let p = WorkspaceLayout.Preset(rawValue: args[i + 1]) { pendingPreset = p }
         if token != nil { phase = .connecting }
     }
@@ -307,7 +309,7 @@ final class AppModel {
             }
             let connection = try await client.get("/api/me", as: Me.self)
             automationAvailable = connection.capabilities?.automation == true
-            liveWorkAvailable = connection.capabilities?.liveWork == true
+            gatewayOffersLiveWork = connection.capabilities?.liveWork == true
             automationRunning = 0
             phase = .ready
             await refreshAll()

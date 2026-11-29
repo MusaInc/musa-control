@@ -43,6 +43,15 @@ final class MusaControlUITests: XCTestCase {
         }
     }
 
+    func testLiveWorkOpensNativeChatGPTBrowser() {
+        let app = launch(extra: ["-live-work"])
+        let browser = app.buttons["Open ChatGPT"].firstMatch
+        XCTAssertTrue(browser.waitForExistence(timeout: 10))
+        browser.tap()
+        XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 15))
+        snap(app, "studio-native-chatgpt-browser")
+    }
+
     /// Four-section navigation: Agents, Terminal, Files, Settings.
     func testFourSections() {
         let app = launch()

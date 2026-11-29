@@ -61,6 +61,7 @@ struct LiveWorkPanel: View {
     @State private var guidanceId = UUID().uuidString
     @State private var showBrowser = false
     @State private var expandBrowser = false
+    @State private var expandRemote = false
     @State private var selectedContent = "conversation"
     @State private var terminal = ""
     @State private var transportIssue: String?
@@ -91,7 +92,6 @@ struct LiveWorkPanel: View {
             }
         }
         .background(Theme.bg)
-        .accessibilityIdentifier("studio.liveWork")
         .task(id: app.activeMachine?.id) {
             snapshot = nil
             transportIssue = nil
@@ -112,6 +112,7 @@ struct LiveWorkPanel: View {
                 browser
             }.background(Theme.bg)
         }
+        .fullScreenCover(isPresented: $expandRemote) { FullScreenDesktopCover() }
         .sheet(item: $commandDecision) { decision in
             NavigationStack {
                 ScrollView {
@@ -427,7 +428,7 @@ struct LiveWorkPanel: View {
         desktop.open(client: app.client, machine: app.activeMachine?.id, display: state.browser.display, presentation: .full)
         desktop.setControl(false)
         expandBrowser = false
-        app.showFullScreenDesktop = true
+        expandRemote = true
         if state.controllable || state.browser.humanCheck == true {
             Task { _ = try? await app.client.send("POST", endpoint + "/focus", as: LiveWorkSnapshot.self) }
         }
