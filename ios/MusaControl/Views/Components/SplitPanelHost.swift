@@ -95,7 +95,7 @@ struct SplitToolPane: View {
                         EmptyNote(icon: "safari", text: "Select a project to inspect its dev server")
                     }
                 case .desktop:
-                    DesktopPane(chrome: .embedded)
+                    DesktopPane(chrome: .compact)
                 case .files:
                     FilesSectionView()
                 case .terminal:
