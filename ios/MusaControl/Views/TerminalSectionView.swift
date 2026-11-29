@@ -44,6 +44,9 @@ struct TerminalSectionView: View {
                 HStack {
                     Label(terminals.current?.title ?? "Terminal", systemImage: "terminal").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.text)
                     Spacer()
+                    if let current = terminals.current {
+                        TerminalCopyMenu(session: current).id(current.id)
+                    }
                     Button("Done") { fullScreen = false }.font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.accent).keyboardShortcut(.escape, modifiers: [])
                 }
                 .padding(.horizontal, 16).frame(height: 44).background(Theme.surface)
@@ -94,6 +97,9 @@ struct TerminalSectionView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 2) {
+                if let current = terminals.current {
+                    TerminalCopyMenu(session: current).id(current.id)
+                }
                 IconButton(systemName: "textformat.size.smaller", help: "Smaller terminal font") {
                     terminals.setFontSize(max(9, terminals.fontSize - 1))
                 }
@@ -219,5 +225,30 @@ struct TerminalPane: View {
     }
     var dot: String {
         switch session.state { case .connected: return "idle"; case .connecting, .reconnecting: return "approval"; case .failed: return "failed"; default: return "other" }
+    }
+}
+
+
+struct TerminalCopyMenu: View {
+    let session: TerminalSession
+    @State private var copied = 0
+
+    var body: some View {
+        Menu {
+            ForEach([50, 100, 250], id: \.self) { count in
+                Button("Copy last \\(count) lines") {
+                    copied = session.copyRecentLines(count)
+                }
+            }
+            if copied > 0 {
+                Text("Copied \\(copied) lines")
+            }
+        } label: {
+            Image(systemName: copied > 0 ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 32, height: 32)
+        }
+        .accessibilityLabel(Text("Copy recent terminal output"))
     }
 }

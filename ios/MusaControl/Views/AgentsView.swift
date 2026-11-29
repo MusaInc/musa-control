@@ -517,7 +517,14 @@ struct AgentTimeline: View {
                     Text(agent.agentName).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.textDim)
                     ProgressView().controlSize(.mini)
                 }
-                MessageText(text: liveStream)
+                ForEach(Array(MessageText.segments(liveStream).enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .prose(let prose):
+                        ProseText(text: prose)
+                    case .code(let language, let code):
+                        CodeBlockView(code: code, language: language)
+                    }
+                }
             }
             .padding(.vertical, 8)
             .id("stream-text")

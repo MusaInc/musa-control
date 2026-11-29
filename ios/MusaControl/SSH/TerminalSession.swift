@@ -197,6 +197,23 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
         Task { try? await writer.write(ByteBuffer(bytes: bytes)) }
     }
 
+    @discardableResult
+    func copyRecentLines(_ limit: Int = 100) -> Int {
+        let data = view.getTerminal().getBufferAsData()
+        let text = String(decoding: data, as: UTF8.self)
+        var lines = text.split(separator: "\\n", omittingEmptySubsequences: false)
+
+        while let last = lines.last,
+              last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.removeLast()
+        }
+
+        let recent = lines.suffix(max(1, limit))
+        guard !recent.isEmpty else { return 0 }
+        UIPasteboard.general.string = recent.joined(separator: "\\n")
+        return recent.count
+    }
+
     // MARK: TerminalViewDelegate
 
     nonisolated func send(source: SwiftTerm.TerminalView, data: ArraySlice<UInt8>) {
