@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import PencilKit
 
 // Unified, chronological conversation feed for an AI coding agent.
 // Every real event — messages, inline images/renders/contact sheets,
@@ -199,8 +200,10 @@ struct FeedEntryView: View {
                 AnsweredNote(event: e)
             case "agent.done", "agent.stopped", "agent.ended":
                 TurnDivider(event: e)
-            case "agent.error":
+            case "agent.error", "agent.crashed":
                 ErrorCard(event: e, inspect: inspect)
+            case "agent.git":
+                GitOpCard(event: e)
             case "agent.plan":
                 PlanCard(event: e)
             case "agent.command_failed" where !Feed.isTestResult(e):
@@ -1361,10 +1364,42 @@ struct LiveProgressRow: View {
     func stepTitleText(_ t: String) -> String { t.hasPrefix("$ ") ? "Running " + String(t.dropFirst(2)) : t }
 }
 
+// MARK: - Git operation card
+
+struct GitOpCard: View {
+    let event: TimelineEvent
+    @State private var expanded = false
+    var cmd: String { event.detail?["command"]?.string ?? event.title }
+    var output: String { event.detail?["output"]?.string ?? "" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { if !output.isEmpty { withAnimation(.snappy(duration: 0.18)) { expanded.toggle() } } } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.accent)
+                    Text(cmd).font(Theme.monoSmall).foregroundStyle(Theme.text).lineLimit(1)
+                    Spacer()
+                    if !output.isEmpty {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 10)).foregroundStyle(Theme.textFaint)
+                    }
+                    Text(Fmt.time(event.ts)).font(.system(size: 11)).foregroundStyle(Theme.textFaint)
+                }
+            }
+            .buttonStyle(.plain)
+            if expanded && !output.isEmpty {
+                LogBox(text: output, maxHeight: 200)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
 // MARK: - Full-screen inspector
 
 struct FullScreenInspector: View {
     let item: InspectionItem
+    var agent: Agent? = nil
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @State private var index: Int = 0
@@ -1372,14 +1407,38 @@ struct FullScreenInspector: View {
     @State private var loadError: String?
     @State private var copied = false
 
+    // Image inspection enhancements: compare, annotate (PencilKit), send to agent
+    @State private var annotating = false
+    @State private var comparing = false
+    @State private var compareSplit: CGFloat = 0.5
+    @State private var canvas = PKCanvasView()
+    @State private var currentUIImage: UIImage?
+    @State private var compareUIImage: UIImage?
+    @State private var sendPrompt = ""
+    @State private var sending = false
+    @State private var sendFeedback: String?
+
     var body: some View {
         VStack(spacing: 0) {
             topBar
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if case .images(let imgs, _) = item, !imgs.isEmpty, (annotating || agent?.controllable == true) {
+                imageActionBar(imgs: imgs)
+            }
         }
         .background(isDarkBackdrop ? Color(Theme.terminalBg) : Theme.bg)
         .onAppear {
             if case .images(_, let initial) = item { index = initial }
+        }
+        .task(id: "\(item.id)-\(index)-\(comparing)") {
+            guard case .images(let imgs, _) = item, imgs.indices.contains(index) else { return }
+            let cur = imgs[index]
+            currentUIImage = await ImageCache.shared.image(client: app.client, path: cur.apiPath, query: cur.query)
+            if comparing && imgs.count >= 2 {
+                let otherIdx = index > 0 ? index - 1 : 1
+                let other = imgs[otherIdx]
+                compareUIImage = await ImageCache.shared.image(client: app.client, path: other.apiPath, query: other.query)
+            }
         }
     }
 
@@ -1409,6 +1468,37 @@ struct FullScreenInspector: View {
                     .foregroundStyle(.white.opacity(0.65))
             }
             Spacer()
+            if case .images(let imgs, _) = item, imgs.indices.contains(index) {
+                if imgs.count >= 2 {
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) { comparing.toggle(); if comparing { annotating = false } }
+                    } label: {
+                        Label("Compare", systemImage: "square.split.2x1")
+                            .font(.system(size: 13, weight: comparing ? .semibold : .medium))
+                            .foregroundStyle(comparing ? Theme.accent : .white.opacity(0.85))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) { annotating.toggle(); if annotating { comparing = false } }
+                } label: {
+                    Label(annotating ? "Editing" : "Annotate", systemImage: "pencil.tip.crop.circle")
+                        .font(.system(size: 13, weight: annotating ? .semibold : .medium))
+                        .foregroundStyle(annotating ? Theme.accent : .white.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+                if !Device.isPhone {
+                    Button {
+                        app.openSplit(.image(imgs[index]))
+                        dismiss()
+                    } label: {
+                        Label("Split", systemImage: "rectangle.split.2x1")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
             if case .code(_, _, let text, _, let proj, let rel) = item {
                 Button { UIPasteboard.general.string = text; copied = true } label: {
                     Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc").font(Theme.label)
@@ -1437,12 +1527,37 @@ struct FullScreenInspector: View {
     @ViewBuilder var content: some View {
         switch item {
         case .images(let imgs, _):
-            TabView(selection: $index) {
-                ForEach(Array(imgs.enumerated()), id: \.element.id) { i, img in
-                    FullImage(path: img.apiPath, query: img.query).tag(i)
+            if comparing, let cur = currentUIImage, let other = compareUIImage {
+                GeometryReader { geo in
+                    ZStack {
+                        Image(uiImage: other).resizable().scaledToFit()
+                        Image(uiImage: cur).resizable().scaledToFit()
+                            .mask(alignment: .leading) {
+                                Rectangle().frame(width: geo.size.width * compareSplit)
+                            }
+                        Rectangle().fill(Color.white.opacity(0.85)).frame(width: 2)
+                            .position(x: geo.size.width * compareSplit, y: geo.size.height / 2)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                        compareSplit = min(max(v.location.x / max(geo.size.width, 1), 0.05), 0.95)
+                    })
                 }
+            } else if annotating, let img = currentUIImage {
+                ZStack {
+                    Image(uiImage: img).resizable().scaledToFit()
+                        .overlay { CanvasRepresentable(canvas: $canvas) }
+                }
+                .padding(12)
+            } else {
+                TabView(selection: $index) {
+                    ForEach(Array(imgs.enumerated()), id: \.element.id) { i, img in
+                        FullImage(path: img.apiPath, query: img.query).tag(i)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: imgs.count > 1 ? .automatic : .never))
             }
-            .tabViewStyle(.page(indexDisplayMode: imgs.count > 1 ? .automatic : .never))
         case .code(_, let path, let text, let isDiff, _, _):
             if isDiff { DiffView(diff: text) }
             else { CodeView(text: text, path: path) }
@@ -1465,6 +1580,74 @@ struct FullScreenInspector: View {
             }
         case .visual(let proj, let it):
             VisualItemView(project: proj, item: it)
+        }
+    }
+
+    private func imageActionBar(imgs: [InspectionImage]) -> some View {
+        HStack(spacing: 10) {
+            if annotating {
+                Button("Clear") { canvas.drawing = PKDrawing() }
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.8))
+            }
+            if let target = agent ?? app.agent(app.focusedAgent), target.controllable {
+                TextField("Instructions for \(target.agentName) about this image…", text: $sendPrompt)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12).frame(height: 36)
+                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                Button {
+                    sendImageToAgent(target: target, title: imgs.indices.contains(index) ? imgs[index].title : "image.png")
+                } label: {
+                    HStack(spacing: 5) {
+                        if sending { ProgressView().controlSize(.small).tint(.white) }
+                        Text(sendFeedback ?? "Send to Agent").font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(Theme.onAccent)
+                    .padding(.horizontal, 14).frame(height: 36)
+                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain).disabled(sending || currentUIImage == nil)
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(Color.black.opacity(0.5))
+    }
+
+    private func sendImageToAgent(target: Agent, title: String) {
+        guard let base = currentUIImage else { return }
+        sending = true; sendFeedback = nil
+        let finalImg: UIImage = {
+            if annotating && !canvas.drawing.bounds.isEmpty {
+                let renderer = UIGraphicsImageRenderer(size: base.size)
+                return renderer.image { _ in
+                    base.draw(in: CGRect(origin: .zero, size: base.size))
+                    let scaleX = base.size.width / max(canvas.bounds.width, 1)
+                    let scaleY = base.size.height / max(canvas.bounds.height, 1)
+                    let drawingImg = canvas.drawing.image(from: canvas.bounds, scale: max(scaleX, scaleY))
+                    drawingImg.draw(in: CGRect(origin: .zero, size: base.size))
+                }
+            }
+            return base
+        }()
+        guard let png = finalImg.pngData() else { sending = false; return }
+        let note = sendPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            defer { sending = false }
+            do {
+                let name = (annotating ? "annotated-" : "review-") + title.replacingOccurrences(of: " ", with: "_")
+                let up = try await app.client.upload("/api/attachments", query: ["project": target.project ?? "musa-control", "name": name.hasSuffix(".png") ? name : name + ".png"], data: png, as: [String: String].self)
+                if let p = up["path"] {
+                    let text = note.isEmpty ? "Please review this image." : note
+                    _ = try await app.client.send("POST", "/api/agents/\(target.id.pathSegment)/send", ["text": text, "attachments": [["name": name, "path": p]]], as: OK.self)
+                    sendFeedback = "Sent"
+                    sendPrompt = ""
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    dismiss()
+                }
+            } catch {
+                sendFeedback = "Failed"
+            }
         }
     }
 }

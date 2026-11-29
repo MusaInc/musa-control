@@ -44,6 +44,7 @@ struct Project: Codable, Identifiable, Hashable {
     let github: String?
     var previews: [PublicPreview]?
     var activeAgents: Int?
+    var version: String?
 
     var icon: String {
         switch kind {
@@ -140,14 +141,29 @@ struct ApprovalPrompt: Codable, Hashable {
     let context: String
     let command: String?
     let options: [ApprovalOption]
-    let selected: Int
+    let selected: Int?
     let signature: String
 }
 
 struct AgentCounts: Codable, Hashable { let edits: Int; let commands: Int; let images: Int; let errors: Int }
 struct LastEvent: Codable, Hashable { let kind: String; let title: String; let ts: Double?; let follow: JSONValue? }
 struct TmuxRef: Codable, Hashable { let session: String; let target: String? }
-struct ManagedRef: Codable, Hashable { let id: String; let tmux: String }
+struct ManagedRef: Codable, Hashable { let id: String; let tmux: String?; let structured: Bool? }
+struct QueuedMessage: Codable, Hashable, Identifiable { let id: String; let text: String; let createdAt: Double; let attachmentCount: Int? }
+
+struct ProviderModelOption: Codable, Hashable, Identifiable {
+    let id: String
+    let label: String
+    let description: String?
+}
+struct ProviderModelCatalog: Codable, Hashable {
+    let provider: String
+    let defaultModel: String
+    let models: [ProviderModelOption]
+    let efforts: [String]
+    let defaultEffort: String?
+    let supportsStructured: Bool?
+}
 
 struct Agent: Codable, Identifiable, Hashable {
     let id: String
@@ -158,6 +174,8 @@ struct Agent: Codable, Identifiable, Hashable {
     let projectInferred: Bool?
     let cwd: String?
     let title: String
+    let customTitle: String?
+    let archived: Bool?
     let lastPrompt: String?
     let lastMessage: String?
     let status: String
@@ -165,20 +183,26 @@ struct Agent: Codable, Identifiable, Hashable {
     let lastActivity: Double
     let startedAt: Double?
     let model: String?
+    let effort: String?
     let pid: Int?
     let mode: String?
+    let runtime: String?
     let tmux: TmuxRef?
     let managed: ManagedRef?
     let controllable: Bool
     let approval: ApprovalPrompt?
     let counts: AgentCounts?
     let lastEvent: LastEvent?
+    let queued: [QueuedMessage]?
 
     var isLive: Bool { ["working", "approval", "idle", "paused"].contains(status) && pid != nil }
+    var isArchived: Bool { archived == true }
+    var isStructured: Bool { runtime == "structured" || managed?.structured == true }
     var icon: String { agent == "gemini" ? "sparkles" : agent == "claude" ? "sparkle" : "terminal" }
 }
 
-struct LaunchResult: Codable { let id: String; let tmux: String; let sessionKey: String? }
+struct LaunchResult: Codable { let id: String; let tmux: String?; let sessionKey: String?; let runtime: String? }
+struct QueueResponse: Codable { let ok: Bool; let queued: [QueuedMessage] }
 
 struct TimelineEvent: Codable, Identifiable, Hashable {
     let id: Int?
@@ -197,7 +221,8 @@ struct TimelineEvent: Codable, Identifiable, Hashable {
         case "agent.prompt", "agent.instruction": return "text.bubble"
         case "agent.message": return "sparkle"
         case "agent.command", "agent.command_done": return "terminal"
-        case "agent.command_failed": return "xmark.octagon"
+        case "agent.git": return "arrow.triangle.branch"
+        case "agent.command_failed", "agent.crashed": return "xmark.octagon"
         case "agent.test": return "checklist"
         case "agent.edit", "file.changed", "file.saved": return "pencil.line"
         case "agent.image", "screenshot.new": return "photo"
@@ -376,6 +401,7 @@ struct Capabilities: Codable, Hashable {
     let terminal: Bool?; let terminalOverSocket: Bool?; let agents: Bool?; let git: Bool?; let github: Bool?
     let remoteDesktop: Bool?; let previews: Bool?; let services: Bool?; let push: Bool?; let relay: String?
     let automation: Bool?
+    let liveWork: Bool?
 }
 struct DeviceRow: Codable, Identifiable, Hashable { let id: String; let name: String; let created_at: Double; let last_seen: Double?; let expires_at: Double; let revoked: Int }
 struct WebSession: Codable { struct Cookie: Codable { let name: String; let value: String; let path: String; let maxAge: Double; let secure: Bool? }; let cookie: Cookie; let base: String? }

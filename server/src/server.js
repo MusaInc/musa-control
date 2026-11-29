@@ -2,6 +2,7 @@
 // /api/pair requires a device token (Authorization: Bearer) — or, for pages
 // and media loaded inside web views, the short-lived mc_web cookie.
 import http from "node:http";
+import net from "node:net";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -20,6 +21,7 @@ import { createVnc } from "./vnc.js";
 import { createVisuals } from "./visuals.js";
 import { createBuilds } from "./builds.js";
 import { createAutomation } from "./automation.js";
+import { createLiveWork } from "./live-work.js";
 import { createGithub } from "./github.js";
 import { createSystem } from "./system.js";
 import { createPush } from "./push.js";
@@ -84,6 +86,7 @@ export function createServer(overrides = {}) {
   const visuals = createVisuals(cfg, projects, events);
   const builds = createBuilds(cfg, db, projects, events);
   const automation = createAutomation(cfg);
+  const liveWork = createLiveWork(cfg, projects);
   const github = createGithub(events);
   const system = createSystem(cfg, events);
   // Relay link (companion linked to a Musa Control account): requests come in
@@ -124,28 +127,30 @@ export function createServer(overrides = {}) {
     return `http://${host}`;
   }
 
-  async function capabilities() {
+  async function capabilities(device) {
     const [tmuxBin, py, git, gh, ss, lsof] = await Promise.all(["tmux", cfg.python3 || "python3", "git", "gh", "ss", "lsof"].map((c) => hasCommand(c)));
     return {
       profile: cfg.profile, platform: process.platform, os: osName(), arch: process.arch, node: process.version,
       terminal: Boolean(tmuxBin), terminalOverSocket: Boolean(tmuxBin && py && terminal.available()), agents: Boolean(tmuxBin),
       git: Boolean(git), github: Boolean(gh), remoteDesktop: fs.existsSync(cfg.noVncDir) && Object.keys(cfg.vnc?.known || {}).length > 0,
       previews: Boolean(ss || lsof), services: cfg.services.length > 0, push: push.enabled || Boolean(relay),
-      relay: relay ? relayState.state : "off", visualiser: true, agentPause: true, automation: automation.enabled,
+      relay: relay ? relayState.state : "off", visualiser: true, agentPause: true, automation: automation.enabled, liveWork: liveWork.available(device),
     };
   }
 
   // ---------- session ----------
   route("GET", "/api/me", async ({ device }) => ({ id: device.id, name: device.name, expiresAt: device.expires_at, via: device.relay ? "relay" : "token",
     server: { version: VERSION, host: cfg.sshHost || (cfg.profile === "personal" ? "musastudios.co.uk" : os.hostname()), profile: cfg.profile, name: cfg.machineName || os.hostname(), user: os.userInfo().username, home: cfg.home },
-    capabilities: await capabilities() }));
-  route("GET", "/api/capabilities", () => capabilities());
+    capabilities: await capabilities(device) }));
+  route("GET", "/api/capabilities", ({ device }) => capabilities(device));
   // A paired device can mint a one-time code to pair another one.
   route("POST", "/api/pair-codes", ({ device }) => { const c = auth.createPairCode(); events.emit({ kind: "device.code", title: `Pairing code created by ${device.name}`, detail: {} }); return c; });
   route("GET", "/api/relay", () => ({ linked: Boolean(cfg.relay?.url), url: cfg.relay?.url || null, machineId: cfg.relay?.machineId || null, ...relayState }));
 
   // ---------- AI providers (on this machine) ----------
   route("GET", "/api/providers", ({ q }) => providers.list({ fresh: q.get("fresh") === "1" }));
+  route("GET", "/api/providers/models", () => agents.modelsFor());
+  route("GET", "/api/providers/:id/models", ({ params }) => agents.modelsFor(params.id));
   route("POST", "/api/providers/:id/login", ({ params, body }) => providers.startLogin(params.id, { method: body.method }));
   route("POST", "/api/providers/:id/install", ({ params, body }) => { confirm(body, "install"); return providers.install(params.id); });
   route("PUT", "/api/providers/:id/key", ({ params, body }) => providers.setKey(params.id, body.key));
@@ -171,7 +176,7 @@ export function createServer(overrides = {}) {
   // ---------- overview ----------
   route("GET", "/api/overview", async () => {
     const [sys, agentList, shots] = await Promise.all([system.snapshot(), agents.list(), screenshots.list({ limit: 12 })]);
-    const recent = events.query({ limit: 60, kinds: ["agent.done", "agent.error", "agent.approval", "build.finished", "ci.finished", "git.commit", "git.push", "screenshot.new", "server.alert", "agent.started", "agent.edit", "file.changed"] });
+    const recent = events.query({ limit: 60, kinds: ["agent.done", "agent.error", "agent.approval", "build.finished", "ci.finished", "git.commit", "git.push", "screenshot.new", "server.alert", "agent.started", "agent.edit", "file.changed", "file.saved", "git.pull"] });
     const changing = new Map();
     for (const e of events.query({ limit: 400, kinds: ["file.changed", "agent.edit"] })) {
       if (!e.project || Date.now() - e.ts > 3600_000) continue;
@@ -189,6 +194,13 @@ export function createServer(overrides = {}) {
   });
   route("GET", "/api/system", () => system.snapshot());
   route("GET", "/api/tmux", async () => ({ sessions: await tmux.listSessions(), panes: await tmux.listPanes() }));
+
+  // ---------- original Musa Live Work ----------
+  route("GET", "/api/live-work", ({ device }) => liveWork.state(device));
+  route("GET", "/api/live-work/terminal", ({ device }) => liveWork.terminal(device));
+  route("POST", "/api/live-work/start", ({ device, body }) => liveWork.start(device, body), { bodyLimit: 32768 });
+  route("POST", "/api/live-work/control", ({ device, body }) => liveWork.control(device, body), { bodyLimit: 32768 });
+  route("POST", "/api/live-work/focus", ({ device }) => liveWork.focus(device), { bodyLimit: 1024 });
 
   // ---------- studio automation ----------
   route("GET", "/api/automation/catalog", () => automation.catalog());
@@ -322,9 +334,10 @@ export function createServer(overrides = {}) {
   route("GET", "/api/github/:owner/:repo/pulls/:n/diff", ({ params }) => github.prDiff(`${params.owner}/${params.repo}`, params.n));
 
   // ---------- agents ----------
-  route("GET", "/api/agents", ({ q }) => agents.list({ includeEnded: q.get("all") !== "0" }));
+  route("GET", "/api/agents", ({ q }) => agents.list({ includeEnded: q.get("all") !== "0", includeArchived: q.get("archived") !== "0" }));
   route("POST", "/api/agents", ({ body }) => agents.launch(body));
   route("GET", "/api/agents/:id", ({ params }) => agents.get(decodeURIComponent(params.id)));
+  route("PATCH", "/api/agents/:id", ({ params, body }) => agents.updateMeta(decodeURIComponent(params.id), body));
   route("GET", "/api/agents/:id/screen", ({ params, q }) => agents.screen(decodeURIComponent(params.id), { ansi: q.get("ansi") !== "0", lines: Math.min(+q.get("lines") || 200, 3000) }));
   route("GET", "/api/agents/:id/timeline", ({ params, q }) => {
     const id = decodeURIComponent(params.id);
@@ -350,7 +363,9 @@ export function createServer(overrides = {}) {
     const seen = new Set(sessionEvents.map((e) => e.id));
     return [...sessionEvents, ...extras.filter((e) => !seen.has(e.id))].sort((a, b) => a.ts - b.ts || (a.id || 0) - (b.id || 0)).slice(-limit);
   });
-  route("POST", "/api/agents/:id/send", ({ params, body }) => agents.send(decodeURIComponent(params.id), String(body.text || "")));
+  route("POST", "/api/agents/:id/send", ({ params, body }) => agents.send(decodeURIComponent(params.id), String(body.text || ""), { attachments: Array.isArray(body.attachments) ? body.attachments : [] }));
+  route("POST", "/api/agents/:id/queue", ({ params, body }) => agents.queueMessage(decodeURIComponent(params.id), String(body.text || ""), Array.isArray(body.attachments) ? body.attachments : []));
+  route("DELETE", "/api/agents/:id/queue/:qid", ({ params }) => agents.removeQueued(decodeURIComponent(params.id), params.qid));
   route("POST", "/api/agents/:id/approval", ({ params, body }) => agents.answer(decodeURIComponent(params.id), body));
   route("POST", "/api/agents/:id/interrupt", ({ params }) => agents.interrupt(decodeURIComponent(params.id)));
   route("POST", "/api/agents/:id/pause", ({ params }) => agents.pause(decodeURIComponent(params.id)));
@@ -372,9 +387,18 @@ export function createServer(overrides = {}) {
   route("GET", "/api/events", ({ req, res, q }) => {
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", "X-Accel-Buffering": "no" });
     const project = q.get("project");
+    const session = q.get("session");
     const since = req.headers["last-event-id"] || q.get("since");
-    const send = (e) => { if (project && e.project && e.project !== project) return; res.write(`${e.id ? `id: ${e.id}\n` : ""}event: ${e.kind}\ndata: ${JSON.stringify(e)}\n\n`); };
-    if (since) for (const e of events.query({ after: since, project, limit: 500 })) send(e);
+    const send = (e) => {
+      if (project && e.project && e.project !== project) return;
+      if (session && e.session && e.session !== session) return;
+      res.write(`${e.id ? `id: ${e.id}\n` : ""}event: ${e.kind}\ndata: ${JSON.stringify(e)}\n\n`);
+    };
+    if (since) {
+      const replayed = events.query({ after: since, project, session, limit: 1000 });
+      for (const e of replayed) send(e);
+      if (replayed.length >= 1000) res.write(`event: resync\ndata: ${JSON.stringify({ reason: "replay_truncated" })}\n\n`);
+    }
     res.write(`event: hello\ndata: ${JSON.stringify({ time: Date.now(), version: VERSION })}\n\n`);
     const unsub = events.subscribe(send);
     const ping = setInterval(() => { if (!auth.authenticate(req)) return res.end(); res.write(`: ping ${Date.now()}\n\n`); }, 5000);
@@ -506,7 +530,7 @@ export function createServer(overrides = {}) {
 
   const server = http.createServer((req, res) => { handle(req, res).catch((e) => { console.error(e); if (!res.headersSent) json(res, 500, { error: "Internal error" }); }); });
   function guardSocket(ws, req) {
-    const timer = setInterval(() => { if (!auth.authenticate(req, {allowCookie:true})) ws.close(4401, "Connection revoked. Pair again."); }, 1000);
+    const timer = setInterval(() => { if (!auth.authenticate(req, {allowCookie:true})) ws.close(4401, "Connection revoked. Pair again."); }, 15000);
     ws.once("close", () => clearInterval(timer));
   }
   server.on("upgrade", (req, socket, head) => {
@@ -517,11 +541,36 @@ export function createServer(overrides = {}) {
     }
     const url = new URL(req.url, "http://localhost");
     const pathname = url.pathname.replace(/^\/control(?=\/)/, "");
-    const m = pathname.match(/^\/api\/vnc\/(\d{1,4})\/ws$/);
     const device = auth.authenticate(req, { allowCookie: true });
     if (pathname === "/api/terminal/ws" && device) {
       return wss.handleUpgrade(req, socket, head, (ws) => { guardSocket(ws, req); terminal.attach(ws, { session: url.searchParams.get("session"), project: url.searchParams.get("project"), dir: url.searchParams.get("dir"), cols: url.searchParams.get("cols"), rows: url.searchParams.get("rows"), device }); });
     }
+    // WebSocket reverse proxy for validated project dev servers (Vite/Next HMR, live apps).
+    const pm = pathname.match(/^\/api\/proxy\/(\d{2,5})(\/.*)?$/);
+    if (pm && device) {
+      const port = Number(pm[1]);
+      const targetPath = (pm[2] || "/") + url.search;
+      (async () => {
+        if (Date.now() - portCache.at > 5000) portCache = { at: Date.now(), set: await previewPorts() };
+        if (!portCache.set.has(port)) { socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return socket.destroy(); }
+        const upstream = net.connect(port, "127.0.0.1", () => {
+          const skip = new Set(["authorization", "cookie", "host", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]);
+          const hdrs = [`${req.method} ${targetPath} HTTP/1.1`, `Host: 127.0.0.1:${port}`];
+          for (let i = 0; i < req.rawHeaders.length; i += 2) {
+            const k = req.rawHeaders[i], v = req.rawHeaders[i + 1];
+            if (!skip.has(k.toLowerCase())) hdrs.push(`${k}: ${v}`);
+          }
+          upstream.write(hdrs.join("\r\n") + "\r\n\r\n");
+          if (head?.length) upstream.write(head);
+          upstream.pipe(socket);
+          socket.pipe(upstream);
+        });
+        upstream.on("error", () => { try { socket.destroy(); } catch {} });
+        socket.on("error", () => { try { upstream.destroy(); } catch {} });
+      })().catch(() => { try { socket.destroy(); } catch {} });
+      return;
+    }
+    const m = pathname.match(/^\/api\/vnc\/(\d{1,4})\/ws$/);
     if (!m || !device) { socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"); return socket.destroy(); }
     wss.handleUpgrade(req, socket, head, (ws) => {
       guardSocket(ws, req);

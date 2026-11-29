@@ -73,9 +73,10 @@ export async function sendText(target, text, { enter = true } = {}) {
   check(target);
   const body = String(text).replace(/\r\n?/g, "\n");
   if (body) {
-    // Paste via a tmux buffer: multi-line prompts arrive as one bracketed paste.
-    await must("tmux", ["set-buffer", "-b", "mc-input", body]);
-    await must("tmux", ["paste-buffer", "-p", "-d", "-b", "mc-input", "-t", target]);
+    // Paste via a unique tmux buffer: multi-line prompts arrive as one bracketed paste without races.
+    const buf = `mc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    await must("tmux", ["set-buffer", "-b", buf, body]);
+    await must("tmux", ["paste-buffer", "-p", "-d", "-b", buf, "-t", target]);
   }
   if (enter) { await new Promise((r) => setTimeout(r, 120)); await must("tmux", ["send-keys", "-t", target, "Enter"]); }
 }

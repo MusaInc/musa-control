@@ -154,6 +154,11 @@ extension View {
 }
 
 enum Fmt {
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
     static func ago(_ ms: Double?) -> String {
         guard let ms, ms > 0 else { return "—" }
         let s = max(0, Date().timeIntervalSince1970 - ms / 1000)
@@ -164,8 +169,7 @@ enum Fmt {
     }
     static func time(_ ms: Double?) -> String {
         guard let ms else { return "" }
-        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
-        return f.string(from: Date(timeIntervalSince1970: ms / 1000))
+        return timeFormatter.string(from: Date(timeIntervalSince1970: ms / 1000))
     }
     static func bytes(_ b: Double?) -> String {
         guard let b else { return "—" }

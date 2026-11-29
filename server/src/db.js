@@ -40,6 +40,10 @@ export function openDb(cfg) {
       id TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL, tmux TEXT NOT NULL,
       session_id TEXT, created_at INTEGER NOT NULL, title TEXT, ended_at INTEGER
     );
+    CREATE TABLE IF NOT EXISTS session_meta (
+      session_key TEXT PRIMARY KEY, custom_title TEXT, archived INTEGER NOT NULL DEFAULT 0,
+      model TEXT, effort TEXT, runtime TEXT, updated_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS builds (
       id TEXT PRIMARY KEY, project TEXT NOT NULL, command TEXT NOT NULL, label TEXT NOT NULL, tmux TEXT NOT NULL,
       log TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, exit_code INTEGER

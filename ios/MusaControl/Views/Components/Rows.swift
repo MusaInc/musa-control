@@ -18,10 +18,17 @@ struct AgentRow: View {
                     Spacer(minLength: 4)
                     Text(Fmt.ago(agent.lastActivity)).font(Theme.caption).foregroundStyle(Theme.textFaint)
                 }
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Text(agent.agentName).foregroundStyle(Theme.textDim)
-                    if let p = app.project(agent.project) { Text("·"); Text(p.name).foregroundStyle(Theme.textDim) }
-                    if agent.controllable { Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(Theme.textFaint).help("Running in tmux: controllable") }
+                    if let m = agent.model, !m.isEmpty {
+                        Text("·")
+                        Text(m).foregroundStyle(Theme.textFaint).lineLimit(1)
+                    }
+                    if let p = app.project(agent.project) { Text("·"); Text(p.name).foregroundStyle(Theme.textDim).lineLimit(1) }
+                    if let q = agent.queued, !q.isEmpty {
+                        Text("·")
+                        Text("\(q.count) queued").foregroundStyle(Theme.accent)
+                    }
                 }
                 .font(Theme.caption).foregroundStyle(Theme.textFaint)
                 if !compact {

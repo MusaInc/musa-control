@@ -7,6 +7,7 @@ struct TerminalSectionView: View {
     @Environment(AppModel.self) private var app
     @Environment(TerminalStore.self) private var terminals
     @State private var tmuxSessions: [TmuxSession] = []
+    @State private var fullScreen = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -37,6 +38,21 @@ struct TerminalSectionView: View {
             if terminals.sessions.isEmpty && !app.fixtures {
                 terminals.newShell(directory: app.project(app.filesProject)?.path)
             }
+        }
+        .fullScreenCover(isPresented: $fullScreen) {
+            VStack(spacing: 0) {
+                HStack {
+                    Label(terminals.current?.title ?? "Terminal", systemImage: "terminal").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.text)
+                    Spacer()
+                    Button("Done") { fullScreen = false }.font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.accent).keyboardShortcut(.escape, modifiers: [])
+                }
+                .padding(.horizontal, 16).frame(height: 44).background(Theme.surface)
+                .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+                if let current = terminals.current {
+                    TerminalPane(session: current).id("fs-\(current.id)").frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(Color(Theme.terminalBg))
         }
     }
 
@@ -76,6 +92,20 @@ struct TerminalSectionView: View {
             }
 
             Spacer(minLength: 4)
+
+            HStack(spacing: 2) {
+                IconButton(systemName: "textformat.size.smaller", help: "Smaller terminal font") {
+                    terminals.setFontSize(max(9, terminals.fontSize - 1))
+                }
+                IconButton(systemName: "textformat.size.larger", help: "Larger terminal font") {
+                    terminals.setFontSize(min(24, terminals.fontSize + 1))
+                }
+                if !fullScreen {
+                    IconButton(systemName: "arrow.up.left.and.arrow.down.right", help: "Full-screen terminal") {
+                        fullScreen = true
+                    }
+                }
+            }
 
             Menu {
                 Button { terminals.newShell() } label: { Label("New shell", systemImage: "plus") }

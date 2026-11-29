@@ -248,7 +248,11 @@ struct PreviewPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                IconButton(systemName: "chevron.left", help: "Back", tint: controller.canGoBack ? Theme.textDim : Theme.textFaint.opacity(0.4)) { controller.goBack() }
+                    .disabled(!controller.canGoBack)
+                IconButton(systemName: "chevron.right", help: "Forward", tint: controller.canGoForward ? Theme.textDim : Theme.textFaint.opacity(0.4)) { controller.goForward() }
+                    .disabled(!controller.canGoForward)
                 Menu {
                     ForEach(all) { s in Button { selected = s.id } label: { Label("\(s.label) — \(s.kind)", systemImage: s.id == current?.id ? "checkmark" : "globe") } }
                     Button { Task { await load() } } label: { Label("Refresh sources", systemImage: "arrow.clockwise") }
@@ -257,8 +261,11 @@ struct PreviewPanel: View {
                 Spacer()
                 Picker("", selection: Binding(get: { width ?? 0 }, set: { width = $0 == 0 ? nil : $0 })) {
                     Text("Fill").tag(CGFloat(0)); Text("Phone").tag(CGFloat(390)); Text("Tablet").tag(CGFloat(820)); Text("Desktop").tag(CGFloat(1280))
-                }.pickerStyle(.segmented).frame(width: 260)
-                IconButton(systemName: "camera", help: "Capture preview screenshot") { capture() }
+                }.pickerStyle(.segmented).frame(width: 240)
+                if let target = app.agent(app.focusedAgent), target.controllable {
+                    IconButton(systemName: "paperplane", help: "Capture & send screenshot to \(target.agentName)", tint: Theme.accent) { capture(sendTo: target) }
+                }
+                IconButton(systemName: "camera", help: "Capture preview screenshot") { capture(sendTo: nil) }
                 IconButton(systemName: showConsole ? "terminal.fill" : "terminal", help: "Console") { showConsole.toggle() }
                 IconButton(systemName: "arrow.clockwise", help: "Reload (⌘R)") { controller.reload() }.keyboardShortcut("r", modifiers: .command)
             }
@@ -287,13 +294,21 @@ struct PreviewPanel: View {
 
     func load() async { sources = try? await app.client.get("/api/projects/\(projectId)/previews", as: PreviewsResponse.self) }
 
-    func capture() {
+    func capture(sendTo agent: Agent?) {
         Task {
             guard let img = await controller.snapshot(), let png = img.pngData() else { status = "Couldn't capture"; return }
             let name = "preview-\(Int(Date().timeIntervalSince1970)).png"
             do {
-                _ = try await app.client.upload("/api/screenshots", query: ["project": projectId, "name": name], data: png, as: Screenshot.self)
-                status = "Captured \(name) — it's in Screenshots."
+                if let agent {
+                    let up = try await app.client.upload("/api/attachments", query: ["project": projectId, "name": name], data: png, as: [String: String].self)
+                    if let p = up["path"] {
+                        _ = try await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/send", ["text": "Current Live Browser screenshot (\(current?.label ?? "preview")):", "attachments": [["name": name, "path": p]]], as: OK.self)
+                        status = "Sent screenshot to \(agent.agentName)."
+                    }
+                } else {
+                    _ = try await app.client.upload("/api/screenshots", query: ["project": projectId, "name": name], data: png, as: Screenshot.self)
+                    status = "Captured \(name)."
+                }
             } catch { status = error.localizedDescription }
         }
     }

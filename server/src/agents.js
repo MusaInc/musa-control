@@ -22,9 +22,11 @@ import { run } from "./exec.js";
 const BIN_DIR = new URL("../bin", import.meta.url).pathname; // musa-preview
 import { expand, resolveBinary } from "./config.js";
 import { agyArgs, agyRoot, agyConversations, agyWorkspaceConversation, agyModel, agySteps, createAgyImages, clean } from "./antigravity.js";
+import { createStructuredRunner, PROVIDER_MODELS } from "./structured-agents.js";
 
 export const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 export const AGENTS = ["claude", "codex", "gemini"];
+export { PROVIDER_MODELS };
 const PARSERS = { claude: parseClaudeLine, codex: parseCodexLine, gemini: parseGeminiLine };
 export const agentName = (a) => ({ claude: "Claude Code", codex: "Codex", gemini: "Gemini · Antigravity" })[a] || a;
 const DAY = 86400_000;
@@ -33,13 +35,19 @@ const SIZE = { w: 180, h: 50 }; // managed agent windows when no client is attac
 export function createAgents(cfg, db, projects, events, { watcher, screenshots, providerEnv, previewDir } = {}) {
   const paused = new Set(); // session keys frozen with SIGSTOP
   const sessions = new Map(); // key → session
+  const structuredRunners = new Map(); // key → StructuredRunner
+  const queues = new Map(); // key → [{ id, text, attachments, createdAt }]
   const files = new Map();    // transcript path → {key, offset, state, agent}
   const offsets = db.get("transcript-offsets", {});
   const managedRows = () => db.raw.prepare("SELECT * FROM managed_agents WHERE ended_at IS NULL").all();
+  const metaGet = db.raw.prepare("SELECT * FROM session_meta WHERE session_key=?");
+  const metaAll = () => new Map(db.raw.prepare("SELECT * FROM session_meta").all().map((r) => [r.session_key, r]));
+  const metaUpsert = db.raw.prepare(`INSERT INTO session_meta(session_key,custom_title,archived,model,effort,runtime,updated_at) VALUES(?,?,?,?,?,?,?)
+    ON CONFLICT(session_key) DO UPDATE SET custom_title=excluded.custom_title, archived=excluded.archived, model=excluded.model, effort=excluded.effort, runtime=excluded.runtime, updated_at=excluded.updated_at`);
   const claudeDir = expand(cfg.claudeProjectsDir), codexDir = expand(cfg.codexSessionsDir), geminiDir = expand(cfg.geminiDir || "~/.gemini");
   const antigravityRoot = agyRoot({ ...cfg, geminiDir: geminiDir });
   const scanAgyImages = createAgyImages(antigravityRoot, screenshots);
-  let agyPolling = false;
+  let agyPolling = false, transcriptPolling = false, promptPolling = false;
   let procs = [];   // live agent processes
   let panes = [];
   let timer = null, procTimer = null, promptTimer = null, saving = 0;
@@ -153,6 +161,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       const evs = parse(line, rec.state);
       const s = sessionFor(f, f.agent, rec.state);
       rec.key = s.key;
+      if (structuredRunners.has(s.key)) continue; // driven directly by structured adapter
       absorb(s, rec.state, f);
       for (const ev of evs) record(s, ev, { quiet: firstRead });
     }
@@ -168,8 +177,10 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     s.lastPrompt = st.lastPrompt || s.lastPrompt;
     s.lastMessage = st.lastMessage || s.lastMessage;
     s.model = st.model || s.model;
+    const wasWorking = s.turn === "working";
     s.turn = st.turn || s.turn;
     s.lastActivity = Math.max(s.lastActivity || 0, f.mtime);
+    if (wasWorking && s.turn === "idle") flushQueue(s.key).catch(() => {});
   }
 
   function record(s, ev, { quiet }) {
@@ -209,6 +220,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
         const project = projects.forPath(row.cwd);
         if (!project) continue;
         const key = `gemini:${row.id}`;
+        if (structuredRunners.has(key)) continue;
         let s = sessions.get(key);
         const first = !s?.antigravity;
         if (!s) {
@@ -256,11 +268,14 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   }
 
   async function pollTranscripts() {
+    if (transcriptPolling) return;
+    transcriptPolling = true;
     try {
       await pollAgy();
       const list = await listTranscripts();
       for (const f of list) await tail(f).catch((e) => console.error("tail", f.file, e.message));
     } catch (e) { console.error("transcripts", e); }
+    finally { transcriptPolling = false; }
   }
 
   // ---------- processes + tmux ----------
@@ -300,8 +315,11 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   }
 
   function link() {
-    for (const s of sessions.values()) { s.pid = null; s.tmux = null; }
-    const claimed = new Set();
+    for (const s of sessions.values()) {
+      if (structuredRunners.has(s.key)) { s.pid = structuredRunners.get(s.key).pid || s.pid; continue; }
+      s.pid = null; s.tmux = null;
+    }
+    const claimed = new Set(structuredRunners.keys());
     const ordered = [...procs].sort((a, b) => (b.sessionId ? 1 : 0) - (a.sessionId ? 1 : 0));
     for (const p of ordered) {
       let s = p.sessionId ? sessions.get(`${p.agent}:${p.sessionId}`) : null;
@@ -336,23 +354,28 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   // ---------- approvals ----------
   const prompts = new Map(); // session key → prompt
   async function pollPrompts() {
-    for (const s of sessions.values()) {
-      if (!s.tmux) { prompts.delete(s.key); continue; }
-      const screen = await tmux.capture(s.tmux.target, { lines: s.antigravity ? 1 : 70 });
-      const p = s.antigravity ? parseAgyPrompt(screen) : parsePrompt(screen);
-      const prev = prompts.get(s.key);
-      if (p) {
-        prompts.set(s.key, { ...p, seenAt: prev?.signature === p.signature ? prev.seenAt : Date.now() });
-        if (prev?.signature !== p.signature) {
-          events.emit({ kind: "agent.approval", project: s.project, session: s.key, title: `${agentName(s.agent)} needs approval: ${p.question}`,
-            detail: { ...p, agent: s.agent, follow: { view: "approval" }, sessionTitle: s.title }, notify: true, dedupe: `${s.key}:prompt:${p.signature}:${Math.floor(Date.now() / 600_000)}` });
-          s.lastEvent = { kind: "agent.approval", title: p.question, ts: Date.now(), follow: { view: "approval" } };
+    if (promptPolling) return;
+    promptPolling = true;
+    try {
+      for (const s of sessions.values()) {
+        if (structuredRunners.has(s.key)) continue; // structured runners deliver approvals directly
+        if (!s.tmux) { prompts.delete(s.key); continue; }
+        const screen = await tmux.capture(s.tmux.target, { lines: s.antigravity ? 1 : 70 });
+        const p = s.antigravity ? parseAgyPrompt(screen) : parsePrompt(screen);
+        const prev = prompts.get(s.key);
+        if (p) {
+          prompts.set(s.key, { ...p, seenAt: prev?.signature === p.signature ? prev.seenAt : Date.now() });
+          if (prev?.signature !== p.signature) {
+            events.emit({ kind: "agent.approval", project: s.project, session: s.key, title: `${agentName(s.agent)} needs approval: ${p.question}`,
+              detail: { ...p, agent: s.agent, follow: { view: "approval" }, sessionTitle: s.title }, notify: true, dedupe: `${s.key}:prompt:${p.signature}:${Math.floor(Date.now() / 600_000)}` });
+            s.lastEvent = { kind: "agent.approval", title: p.question, ts: Date.now(), follow: { view: "approval" } };
+          }
+        } else if (prev) {
+          prompts.delete(s.key);
+          events.emit({ kind: "agent.approval_cleared", project: s.project, session: s.key, title: "Approval prompt closed", detail: { signature: prev.signature }, persist: false });
         }
-      } else if (prev) {
-        prompts.delete(s.key);
-        events.emit({ kind: "agent.approval_cleared", project: s.project, session: s.key, title: "Approval prompt closed", detail: { signature: prev.signature }, persist: false });
       }
-    }
+    } finally { promptPolling = false; }
   }
 
 
@@ -372,22 +395,32 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     return { status: "ended", text: "Not running" };
   }
 
-  function view(s) {
+  function view(s, metaMap = null) {
     const st = statusOf(s);
+    const m = metaMap ? metaMap.get(s.key) : metaGet.get(s.key);
+    const hasStructured = structuredRunners.has(s.key);
+    const runtime = hasStructured ? "structured" : s.tmux ? "tmux" : (m?.runtime || "external");
+    const queued = (queues.get(s.key) || []).map((q) => ({ id: q.id, text: q.text, createdAt: q.createdAt, attachmentCount: q.attachments?.length || 0 }));
     return {
-      id: s.key, agent: s.agent, agentName: agentName(s.agent), sessionId: s.sessionId, project: s.project, projectInferred: Boolean(s.projectInferred && !s.cwdProject), cwd: s.cwd, title: s.title || (s.cwd ? path.basename(s.cwd) : "Session"),
+      id: s.key, agent: s.agent, agentName: agentName(s.agent), sessionId: s.sessionId, project: s.project, projectInferred: Boolean(s.projectInferred && !s.cwdProject), cwd: s.cwd,
+      title: m?.custom_title || s.title || (s.cwd ? path.basename(s.cwd) : "Session"),
+      customTitle: m?.custom_title || null,
+      archived: Boolean(m?.archived),
       lastPrompt: s.lastPrompt?.slice(0, 20000) || null, lastMessage: s.lastMessage?.slice(0, 20000) || null, status: st.status, statusText: st.text,
-      lastActivity: s.lastActivity, startedAt: s.startedAt || null, model: s.model || null, pid: s.pid || null, mode: s.mode || null,
-      tmux: s.tmux ? { session: s.tmux.session, target: s.tmux.target } : null, managed: s.managed || null, controllable: Boolean(s.tmux),
-      activityOnly: Boolean(s.antigravity && !s.tmux),
+      lastActivity: s.lastActivity, startedAt: s.startedAt || null, model: s.model || m?.model || null, effort: s.effort || m?.effort || null,
+      pid: s.pid || null, mode: s.mode || null, runtime,
+      tmux: s.tmux ? { session: s.tmux.session, target: s.tmux.target } : null, managed: s.managed || null, controllable: Boolean(s.tmux || hasStructured),
+      activityOnly: Boolean(s.antigravity && !s.tmux && !hasStructured),
       approval: prompts.get(s.key) || null, counts: s.counts, lastEvent: s.lastEvent || null,
+      queued,
     };
   }
 
-  function list({ includeEnded = true } = {}) {
-    return [...sessions.values()].map(view)
-      .filter((v) => includeEnded || v.status !== "ended")
-      .sort((a, b) => rank(a) - rank(b) || b.lastActivity - a.lastActivity);
+  function list({ includeEnded = true, includeArchived = true } = {}) {
+    const metaMap = metaAll();
+    return [...sessions.values()].map((s) => view(s, metaMap))
+      .filter((v) => (includeEnded || v.status !== "ended") && (includeArchived || !v.archived))
+      .sort((a, b) => (a.archived ? 1 : 0) - (b.archived ? 1 : 0) || rank(a) - rank(b) || b.lastActivity - a.lastActivity);
   }
   const rank = (v) => ({ approval: 0, working: 1, paused: 2, idle: 2, exited: 3, failed: 4, ended: 5 })[v.status] ?? 6;
 
@@ -397,8 +430,62 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     return s;
   }
 
+  // ---------- session metadata & follow-up queue ----------
+  async function updateMeta(id, { title, archived, model, effort } = {}) {
+    const s = get(id);
+    const cur = metaGet.get(s.key) || { custom_title: null, archived: 0, model: s.model || null, effort: s.effort || null, runtime: structuredRunners.has(s.key) ? "structured" : s.tmux ? "tmux" : "external" };
+    const nextTitle = title !== undefined ? (String(title).trim().slice(0, 200) || null) : cur.custom_title;
+    const nextArchived = archived !== undefined ? (archived ? 1 : 0) : cur.archived;
+    const nextModel = model !== undefined ? (model ? String(model).trim() : null) : cur.model;
+    const nextEffort = effort !== undefined ? (effort ? String(effort).trim() : null) : cur.effort;
+    metaUpsert.run(s.key, nextTitle, nextArchived, nextModel, nextEffort, cur.runtime, Date.now());
+    if (nextModel) s.model = nextModel;
+    if (nextEffort) s.effort = nextEffort;
+    const runner = structuredRunners.get(s.key);
+    if (runner && (model !== undefined || effort !== undefined)) {
+      await runner.setModel(nextModel, nextEffort).catch(() => {});
+    }
+    events.emit({ kind: "agent.updated", project: s.project, session: s.key, title: `Updated ${nextTitle || s.title || "session"}`, detail: { title: nextTitle, archived: Boolean(nextArchived), model: nextModel, effort: nextEffort }, persist: false });
+    return view(s);
+  }
+
+  async function queueMessage(id, text, attachments = []) {
+    const s = get(id);
+    if (!s.tmux && !structuredRunners.has(s.key)) throw Object.assign(new Error("This session is read-only."), { status: 409 });
+    const item = { id: crypto.randomUUID().slice(0, 8), text: String(text || ""), attachments: Array.isArray(attachments) ? attachments : [], createdAt: Date.now() };
+    const q = queues.get(s.key) || [];
+    q.push(item);
+    queues.set(s.key, q);
+    events.emit({ kind: "agent.queue_changed", project: s.project, session: s.key, title: "Queued follow-up", detail: { count: q.length }, persist: false });
+    const st = statusOf(s).status;
+    if (st === "idle" && !prompts.get(s.key)) await flushQueue(s.key);
+    return { ok: true, queued: (queues.get(s.key) || []).map((x) => ({ id: x.id, text: x.text, createdAt: x.createdAt, attachmentCount: x.attachments.length })) };
+  }
+
+  function removeQueued(id, queueId) {
+    const s = get(id);
+    const q = (queues.get(s.key) || []).filter((x) => x.id !== queueId);
+    if (q.length) queues.set(s.key, q); else queues.delete(s.key);
+    events.emit({ kind: "agent.queue_changed", project: s.project, session: s.key, title: "Updated queue", detail: { count: q.length }, persist: false });
+    return { ok: true, queued: q.map((x) => ({ id: x.id, text: x.text, createdAt: x.createdAt, attachmentCount: x.attachments.length })) };
+  }
+
+  async function flushQueue(key) {
+    const q = queues.get(key);
+    if (!q?.length || prompts.get(key)) return;
+    const next = q.shift();
+    if (!q.length) queues.delete(key);
+    try {
+      await send(key, next.text, { attachments: next.attachments });
+    } catch (e) {
+      q.unshift(next);
+      queues.set(key, q);
+      throw e;
+    }
+  }
+
   // ---------- control ----------
-  async function launch({ agent, project, prompt = "", mode = "default", resume = null, allowDuplicate = false, model = null, previewHint = false }) {
+  async function launch({ agent, project, prompt = "", mode = "default", resume = null, allowDuplicate = false, model = null, effort = null, runtime = "tmux", attachments = [], previewHint = false }) {
     if (!AGENTS.includes(agent)) throw Object.assign(new Error("agent must be claude, codex or gemini"), { status: 400 });
     if (cfg.hosted) {
       if (agent !== "codex") throw Object.assign(new Error("This workspace uses your own ChatGPT subscription."), { status: 403 });
@@ -421,12 +508,72 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     if (conflict && mode !== "plan" && mode !== "read-only")
       throw Object.assign(new Error("An agent is already using this workspace. Open that session or start in a separate checkout."), { status: 409, body: { duplicate: conflict.id } });
     const id = crypto.randomUUID();
-    const name = `mc-${agent}-${p.id.slice(0, 24)}-${id.slice(0, 4)}`;
-    // The Visualiser folder for this project, and an optional one-line note
-    // in the first prompt so the agent knows it can show its outputs there.
     const pdir = previewDir ? previewDir(p.id) : null;
     if (pdir) fs.mkdirSync(pdir, { recursive: true });
     if (pdir && previewHint && prompt && !resume) prompt = `${prompt}\n\n(Musa Control: to show me an image, chart, 3D model, HTML page or video while you work, save it into $MUSA_PREVIEW_DIR or run \`musa-preview <file>\`; it appears in my live Visualiser.)`;
+    const binPath = { claude: cfg.claudeBinary, codex: cfg.codexBinary, gemini: agy }[agent];
+    const binDir = path.dirname(binPath);
+    const baseEnv = {
+      PATH: [binDir, BIN_DIR, process.env.PATH].filter(Boolean).join(":"),
+      ...(pdir ? { MUSA_PREVIEW_DIR: pdir } : {}),
+      ...(providerEnv && !agy ? providerEnv(agent) : {}),
+    };
+
+    // ---------- Structured programmatic runtime ----------
+    if (runtime === "structured") {
+      const sessionObj = {
+        key: `${agent}:${resume || id}`, agent, sessionId: resume || id, transcript: null,
+        cwd: p.path, cwdProject: p.id, project: p.id, title: prompt.slice(0, 120) || p.name,
+        lastPrompt: prompt || null, lastMessage: null, lastActivity: Date.now(), startedAt: Date.now(),
+        model: model || null, effort: effort || null, turn: prompt ? "working" : "idle",
+        counts: { edits: 0, commands: 0, images: 0, errors: 0 }, lastEvent: null,
+        managed: { id, tmux: null, structured: true }, mode: "structured", pid: null, tmux: null,
+      };
+      const runner = createStructuredRunner({
+        agent, id, sessionId: resume || id, cwd: p.path, project: p.id, binary: binPath,
+        mode, model, effort, resume, env: baseEnv,
+        onEvent: (ev) => {
+          sessionObj.lastActivity = Date.now();
+          record(sessionObj, { ...ev, ts: ev.ts || Date.now() }, { quiet: false });
+          if (ev.kind === "agent.done") flushQueue(sessionObj.key).catch(() => {});
+        },
+        onApproval: (appr) => {
+          if (appr) prompts.set(sessionObj.key, appr);
+          else prompts.delete(sessionObj.key);
+        },
+        onState: (patch) => {
+          if (patch.turn) sessionObj.turn = patch.turn;
+          if (patch.model) sessionObj.model = patch.model;
+          if (patch.effort) sessionObj.effort = patch.effort;
+          if (patch.lastPrompt) sessionObj.lastPrompt = patch.lastPrompt;
+          if (patch.lastMessage) sessionObj.lastMessage = patch.lastMessage;
+          sessionObj.lastActivity = Date.now();
+        },
+        onExit: () => {
+          structuredRunners.delete(sessionObj.key);
+          prompts.delete(sessionObj.key);
+          sessionObj.pid = null;
+          sessionObj.turn = "idle";
+          sessionObj.managed = null;
+          try { db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), id); } catch {}
+        },
+      });
+      const started = await runner.start(prompt, attachments);
+      sessionObj.pid = started.pid;
+      sessionObj.sessionId = started.sessionId;
+      sessionObj.key = started.key;
+      sessions.set(sessionObj.key, sessionObj);
+      structuredRunners.set(sessionObj.key, runner);
+      metaUpsert.run(sessionObj.key, null, 0, model || null, effort || null, "structured", Date.now());
+      db.raw.prepare("INSERT INTO managed_agents(id,agent,project,cwd,tmux,session_id,created_at,title) VALUES(?,?,?,?,?,?,?,?)")
+        .run(id, agent, p.id, p.path, `structured:${id}`, sessionObj.sessionId, Date.now(), prompt.slice(0, 200) || null);
+      events.emit({ kind: "agent.started", project: p.id, session: sessionObj.key, title: `Started ${agentName(agent)} in ${p.name}${resume ? " (resumed)" : ""}`, detail: { runtime: "structured", prompt: prompt.slice(0, 2000), mode, model, effort } });
+      watcher?.activate(p.id).catch(() => {});
+      return { id, tmux: null, sessionKey: sessionObj.key, runtime: "structured" };
+    }
+
+    // ---------- Interactive tmux TUI fallback runtime ----------
+    const name = `mc-${agent}-${p.id.slice(0, 24)}-${id.slice(0, 4)}`;
     let cmd;
     if (agent === "claude") {
       const args = [cfg.claudeBinary];
@@ -434,6 +581,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       if (mode === "unattended") args.push("--dangerously-skip-permissions");
       else if (["acceptEdits", "plan", "default"].includes(mode)) args.push("--permission-mode", mode);
       if (model) args.push("--model", model);
+      if (effort) args.push("--effort", effort);
       if (prompt && !resume) args.push("--", prompt);
       cmd = args.map((a, i) => (i === 0 ? a : shq(a))).join(" ");
     } else if (agent === "gemini") {
@@ -444,17 +592,11 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       if (mode === "unattended") args.push("--dangerously-bypass-approvals-and-sandbox");
       else args.push("-a", "on-request", "-s", mode === "read-only" ? "read-only" : "workspace-write");
       if (model) args.push("-m", model);
+      if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
       if (prompt && !resume) args.push(prompt);
       cmd = args.map((a, i) => (i === 0 ? a : shq(a))).join(" ");
     }
-    // A login shell for the user's profile; binaries are absolute (config.js)
-    // and PATH is passed through, so nvm-installed agents are found.
-    const binDir = path.dirname({ claude: cfg.claudeBinary, codex: cfg.codexBinary, gemini: agy }[agent]);
-    const env = { PATH: [binDir, BIN_DIR, process.env.PATH].filter(Boolean).join(":") };
-    // Optional API keys the user saved on this machine (providers.js); the
-    // agent's own sign-in is used when there are none.
-    // They go through a 0600 file the shell reads and deletes, never through
-    // command-line arguments other local users could see in `ps`.
+    const env = { PATH: baseEnv.PATH };
     const keyEnv = providerEnv && !agy ? providerEnv(agent) : {};
     let pre = "";
     if (Object.keys(keyEnv).length) {
@@ -468,8 +610,6 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     await tmux.newSession(name, p.path, `bash -lc ${shq(`${pre}${previewEnv}export PATH=${shq(env.PATH)}:"$PATH"; exec ${cmd}`)}`, { width: SIZE.w, height: SIZE.h });
     db.raw.prepare("INSERT INTO managed_agents(id,agent,project,cwd,tmux,session_id,created_at,title) VALUES(?,?,?,?,?,?,?,?)")
       .run(id, agent, p.id, p.path, name, agent === "claude" ? (resume || id) : resume, Date.now(), prompt.slice(0, 200) || null);
-    // An agent that dies at once (not installed, bad flag, auth expired) used
-    // to vanish silently. Watch it briefly and report what it printed.
     const failure = await startupFailure(name);
     if (failure) {
       db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), id);
@@ -478,24 +618,41 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       throw Object.assign(new Error(`${agentName(agent)} exited straight away${failure.status != null ? ` (exit ${failure.status})` : ""}: ${failure.output.split("\n").filter(Boolean).slice(-3).join(" · ") || "no output"}`), { status: 502, body: { output: failure.output } });
     }
     const known = resume || agent === "claude" ? `${agent}:${resume || id}` : null;
-    events.emit({ kind: "agent.started", project: p.id, session: known, title: `Started ${agentName(agent)} in ${p.name}${resume ? " (resumed)" : ""}`, detail: { tmux: name, prompt: prompt.slice(0, 2000), mode } });
+    events.emit({ kind: "agent.started", project: p.id, session: known, title: `Started ${agentName(agent)} in ${p.name}${resume ? " (resumed)" : ""}`, detail: { tmux: name, prompt: prompt.slice(0, 2000), mode, model, effort } });
     watcher?.activate(p.id).catch(() => {});
     setTimeout(() => pollProcesses().catch(() => {}), 1500);
-    return { id, tmux: name, sessionKey: known };
+    return { id, tmux: name, sessionKey: known, runtime: "tmux" };
   }
 
-  async function send(id, text) {
+  async function send(id, text, { attachments = [] } = {}) {
     const s = get(id);
+    const runner = structuredRunners.get(s.key);
+    if (runner) {
+      if (prompts.get(s.key)) throw Object.assign(new Error("The agent is waiting for an approval answer first."), { status: 409 });
+      return runner.send(text, attachments);
+    }
     if (!s.tmux) throw Object.assign(new Error("This session isn't running in tmux, so Musa Control can only watch it."), { status: 409 });
     if (paused.has(s.key)) await resumeAgent(id); // a new instruction un-pauses
     if (prompts.get(id)) throw Object.assign(new Error("The agent is waiting for an approval answer first."), { status: 409 });
-    await tmux.sendText(s.tmux.target, text);
-    events.emit({ kind: "agent.instruction", project: s.project, session: s.key, title: `You: ${String(text).slice(0, 160)}`, detail: { text: String(text).slice(0, 20000) } });
+    const extra = [];
+    for (const att of attachments || []) {
+      if (!att?.path) continue;
+      extra.push(`Attached file: ${att.path}`);
+      if (/\.(png|jpe?g|webp|gif)$/i.test(att.path)) {
+        screenshots?.consider(att.path, { project: s.project, session: s.key, source: "user" }).catch(() => {});
+        events.emit({ kind: "agent.image", project: s.project, session: s.key, title: path.basename(att.path), detail: { path: att.path, source: "user" } });
+      }
+    }
+    const body = [String(text || "").trim(), ...extra].filter(Boolean).join("\n\n");
+    await tmux.sendText(s.tmux.target, body);
+    events.emit({ kind: "agent.instruction", project: s.project, session: s.key, title: `You: ${String(body).slice(0, 160)}`, detail: { text: String(body).slice(0, 20000), attachments: (attachments || []).map((a) => a.path).filter(Boolean) } });
     return { ok: true };
   }
 
   async function answer(id, { signature, option, via = null }) {
     const s = get(id);
+    const runner = structuredRunners.get(s.key);
+    if (runner) return runner.answer(signature, option);
     if (!s.tmux) throw Object.assign(new Error("Not controllable"), { status: 409 });
     const screen = await tmux.capture(s.tmux.target, { lines: s.antigravity ? 1 : 70 });
     const p = s.antigravity ? parseAgyPrompt(screen) : parsePrompt(screen);
@@ -527,6 +684,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   async function reconcileManaged() {
     const names = new Set((await tmux.listSessions()).map((s) => s.name));
     for (const row of managedRows()) {
+      if (String(row.tmux || "").startsWith("structured:")) continue;
       if (Date.now() - row.created_at < 10_000 || names.has(row.tmux)) continue;
       db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), row.id);
     }
@@ -539,6 +697,8 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
 
   async function interrupt(id) {
     const s = get(id);
+    const runner = structuredRunners.get(s.key);
+    if (runner) return runner.interrupt();
     if (!s.tmux) throw Object.assign(new Error("Not controllable"), { status: 409 });
     if (paused.has(s.key)) await resumeAgent(id);
     await tmux.sendKeys(s.tmux.target, ["Escape"]);
@@ -562,7 +722,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   }
   async function pause(id) {
     const s = get(id);
-    if (!s.pid || !s.tmux) throw Object.assign(new Error("Only a running tmux session can be paused."), { status: 409 });
+    if (!s.pid || (!s.tmux && !structuredRunners.has(s.key))) throw Object.assign(new Error("Only a running session can be paused."), { status: 409 });
     for (const pid of await processTree(s.pid)) { try { process.kill(pid, "SIGSTOP"); } catch {} }
     paused.add(s.key);
     events.emit({ kind: "agent.paused", project: s.project, session: s.key, title: "Paused from Musa Control", detail: {} });
@@ -580,6 +740,15 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   // never killed from here.
   async function end(id) {
     const s = get(id);
+    const runner = structuredRunners.get(s.key);
+    if (runner) {
+      await runner.stop();
+      structuredRunners.delete(s.key);
+      if (s.managed?.id) db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), s.managed.id);
+      events.emit({ kind: "agent.ended", project: s.project, session: s.key, title: `Ended ${agentName(s.agent)} session`, detail: { runtime: "structured" } });
+      s.managed = null; s.pid = null; s.turn = "idle";
+      return { ok: true };
+    }
     if (!s.managed) throw Object.assign(new Error("Only sessions launched from Musa Control can be ended here."), { status: 403 });
     try { await tmux.sendKeys(s.managed.tmux, ["C-c"]); await new Promise((r) => setTimeout(r, 400)); await tmux.sendKeys(s.managed.tmux, ["C-c"]); } catch {}
     await new Promise((r) => setTimeout(r, 1500));
@@ -593,7 +762,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   async function screen(id, { ansi = true, lines = 200 } = {}) {
     const s = get(id);
     if (!s.tmux && s.antigravity) return { text: clean((s.activityLines || []).join("\n\n"), 48000), controllable: false, activityOnly: true };
-    if (!s.tmux) return { text: null, controllable: false };
+    if (!s.tmux) return { text: null, controllable: structuredRunners.has(s.key) };
     return { text: await tmux.capture(s.tmux.target, { ansi, lines }), controllable: true, tmux: s.tmux.session };
   }
 
@@ -607,6 +776,11 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     return { path: full };
   }
 
+  function modelsFor(provider) {
+    if (provider && PROVIDER_MODELS[provider]) return PROVIDER_MODELS[provider];
+    return PROVIDER_MODELS;
+  }
+
   async function start() {
     await pollTranscripts();
     await pollProcesses();
@@ -615,7 +789,12 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     procTimer = setInterval(() => pollProcesses().catch(() => {}), 4000);
     promptTimer = setInterval(() => pollPrompts().catch(() => {}), 1500);
   }
-  function stop() { clearInterval(timer); clearInterval(procTimer); clearInterval(promptTimer); db.set("transcript-offsets", offsets); }
+  function stop() {
+    clearInterval(timer); clearInterval(procTimer); clearInterval(promptTimer);
+    for (const runner of structuredRunners.values()) runner.stop().catch(() => {});
+    structuredRunners.clear();
+    db.set("transcript-offsets", offsets);
+  }
 
-  return { start, stop, list, get: (id) => view(get(id)), launch, send, answer, interrupt, pause, resume: resumeAgent, end, screen, attachFile, pollTranscripts, pollProcesses, pollPrompts, _sessions: sessions };
+  return { start, stop, list, get: (id) => view(get(id)), launch, send, queueMessage, removeQueued, updateMeta, modelsFor, answer, interrupt, pause, resume: resumeAgent, end, screen, attachFile, pollTranscripts, pollProcesses, pollPrompts, _sessions: sessions };
 }

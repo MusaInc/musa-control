@@ -8,10 +8,12 @@ struct AgentLauncher: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @State private var agent = UserDefaults.standard.string(forKey: "launcher.agent") ?? "claude"
-    @State private var geminiModel = "gemini-4-neon-high"
+    @State private var model = ""
+    @State private var effort = ""
+    @AppStorage("launcher.runtime") private var runtime = "structured"
     @State private var project: String?
     @State private var prompt = ""
-    @AppStorage("launcher.permissionMode") private var mode = "unattended"
+    @AppStorage("launcher.permissionMode") private var mode = "default"
     @AppStorage("launcher.previewHint") private var previewHint = true
     @State private var busy = false
     @State private var error: String?
@@ -21,11 +23,12 @@ struct AgentLauncher: View {
     private var hosted: Bool { app.activeMachine?.kind == .direct && app.activeMachine?.isPersonal == false }
 
     private var providerName: String { agent == "gemini" ? "Gemini" : agent == "claude" ? "Claude Code" : "Codex" }
+    private var catalog: ProviderModelCatalog? { app.providerModels[agent] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("New agent task").font(.system(size: 19, weight: .semibold))
+                Text("New conversation").font(.system(size: 19, weight: .semibold))
                 Spacer()
                 IconButton(systemName: "xmark", help: "Close") { dismiss() }
             }
@@ -34,31 +37,25 @@ struct AgentLauncher: View {
                 Label("Codex", systemImage: "terminal").tag("codex")
                 if !hosted { Label("Gemini", systemImage: "sparkles").tag("gemini") }
             }.pickerStyle(.segmented)
-            // The project decides where the agent runs and what it can edit, so
-            // it is never chosen silently: the last workspace is only a
-            // suggestion and is named on the Start button.
             ViewThatFits(in: .horizontal) {
                 HStack { runsIn; Spacer(); permissions }
                 VStack(alignment: .leading, spacing: 8) { runsIn; permissions }
             }
-            if agent == "gemini" {
-                Picker("Model", selection: $geminiModel) {
-                    Text("CLI default").tag("")
-                    Text("Gemini 4 Neon (High)").tag("gemini-4-neon-high")
-                    Text("Gemini 4 Neon (Medium)").tag("gemini-4-neon-medium")
-                    Text("Gemini 4 Argon (High)").tag("gemini-4-argon-high")
-                }.pickerStyle(.menu)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { modelPicker; effortPicker; Spacer(); runtimePicker }
+                VStack(alignment: .leading, spacing: 8) { modelPicker; effortPicker; runtimePicker }
             }
-            TextField("What should \(providerName) do?", text: $prompt, axis: .vertical)
+            TextField("What should \(providerName) work on?", text: $prompt, axis: .vertical)
                 .lineLimit(4...12).font(.system(size: 14)).focused($focus)
                 .padding(12).background(Theme.raised, in: RoundedRectangle(cornerRadius: 10))
                 .accessibilityIdentifier("launcher.prompt")
             Toggle(isOn: $previewHint) {
-                Text("Tell the agent it can show me charts, images, models and pages in the Visualiser").font(Theme.caption).foregroundStyle(Theme.textDim)
+                Text("Enable visual artifact output ($MUSA_PREVIEW_DIR)").font(Theme.caption).foregroundStyle(Theme.textDim)
             }
             .toggleStyle(.switch).tint(Theme.accent)
-            .help("Adds one line to the first prompt naming $MUSA_PREVIEW_DIR and musa-preview.")
-            Text(agent == "gemini" ? "Runs in tmux. Use Open in Terminal to answer Antigravity’s permission prompts." : "Keeps working when you disconnect. Unattended mode allows commands and edits across this computer without approval prompts.")
+            Text(runtime == "structured"
+                 ? "Streams real-time messages, diffs, commands, images and approvals natively. Keeps running on the server if you disconnect."
+                 : "Runs as an interactive CLI in tmux. Keeps working when you disconnect.")
                 .font(Theme.caption).foregroundStyle(Theme.textFaint)
             if let error {
                 VStack(alignment: .leading, spacing: 6) {
@@ -82,11 +79,54 @@ struct AgentLauncher: View {
                 .accessibilityIdentifier("launcher.start")
             }
         }
-        .padding(20).frame(minWidth: Device.isPhone ? nil : 360, idealWidth: 600)
+        .padding(20).frame(minWidth: Device.isPhone ? nil : 360, idealWidth: 620)
         .frame(maxHeight: Device.isPhone ? CGFloat.infinity : nil, alignment: .top)
         .background(Theme.surface)
-        .onAppear { project = initialProject ?? app.workspaceProject; if hosted { agent = "codex" }; if agent == "gemini" && mode == "unattended" { mode = "default" }; focus = true }
-        .onChange(of: agent) { _, a in mode = mode == "unattended" && a != "gemini" ? "unattended" : "default"; if !hosted { UserDefaults.standard.set(a, forKey: "launcher.agent") } }
+        .onAppear {
+            project = initialProject ?? app.activeProjectId
+            if hosted { agent = "codex" }
+            if agent == "gemini" && mode == "unattended" { mode = "default" }
+            syncDefaultsForAgent()
+            focus = true
+        }
+        .onChange(of: agent) { _, a in
+            mode = mode == "unattended" && a != "gemini" ? "unattended" : "default"
+            if !hosted { UserDefaults.standard.set(a, forKey: "launcher.agent") }
+            syncDefaultsForAgent()
+        }
+    }
+
+    private func syncDefaultsForAgent() {
+        model = catalog?.defaultModel ?? (agent == "gemini" ? "gemini-4-neon-high" : "")
+        effort = catalog?.defaultEffort ?? ""
+    }
+
+    var modelPicker: some View {
+        Picker("Model", selection: $model) {
+            Text("Default model").tag("")
+            if let models = catalog?.models {
+                ForEach(models) { m in Text(m.label).tag(m.id) }
+            } else if agent == "gemini" {
+                Text("Gemini 4 Neon (High)").tag("gemini-4-neon-high")
+                Text("Gemini 4 Neon (Medium)").tag("gemini-4-neon-medium")
+            }
+        }.pickerStyle(.menu)
+    }
+
+    @ViewBuilder var effortPicker: some View {
+        if let efforts = catalog?.efforts, !efforts.isEmpty {
+            Picker("Effort", selection: $effort) {
+                Text("Default effort").tag("")
+                ForEach(efforts, id: \.self) { e in Text(e.capitalized).tag(e) }
+            }.pickerStyle(.menu)
+        }
+    }
+
+    var runtimePicker: some View {
+        Picker("Mode", selection: $runtime) {
+            Text("Native Stream").tag("structured")
+            Text("Terminal (tmux)").tag("tmux")
+        }.pickerStyle(.menu)
     }
 
     var runsIn: some View {
@@ -126,12 +166,13 @@ struct AgentLauncher: View {
         Task {
             defer { busy = false }
             do {
-                var body: [String: Any] = ["agent": agent, "project": project, "prompt": prompt, "mode": mode, "allowDuplicate": allowDuplicate, "previewHint": previewHint]
-                if agent == "gemini" && !geminiModel.isEmpty { body["model"] = geminiModel }
+                var body: [String: Any] = ["agent": agent, "project": project, "prompt": prompt, "mode": mode, "allowDuplicate": allowDuplicate, "previewHint": previewHint, "runtime": runtime]
+                if !model.isEmpty { body["model"] = model }
+                if !effort.isEmpty { body["effort"] = effort }
                 let r = try await app.client.send("POST", "/api/agents", body, as: LaunchResult.self)
-                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                if runtime != "structured" { try? await Task.sleep(nanoseconds: 1_500_000_000) }
                 await app.refreshAgents()
-                let target = r.sessionKey.flatMap { k in app.agents.first { $0.id == k } }?.id ?? app.agents.first { $0.tmux?.session == r.tmux }?.id
+                let target = r.sessionKey.flatMap { k in app.agents.first { $0.id == k } }?.id ?? r.tmux.flatMap { t in app.agents.first { $0.tmux?.session == t }?.id }
                 if let target { app.openAgent(target) } else { app.go(.agents) }
                 dismiss()
             } catch let e as GatewayError where e.isConflict {
@@ -159,6 +200,14 @@ struct QuickSwitcher: View {
         for a in app.agents where a.status != "ended" { out.append(Item(id: "a" + a.id, title: a.title, subtitle: "\(a.agentName) · \(a.statusText)", icon: a.icon) { app.openAgent(a.id) }) }
         for p in app.projects { out.append(Item(id: "p" + p.id, title: p.name, subtitle: "Files · \(p.kind)", icon: p.icon) { app.openWorkspace(p.id) }) }
         for s in AppSection.allCases { out.append(Item(id: "s" + s.rawValue, title: s.title, subtitle: "Section", icon: s.icon) { app.go(s) }) }
+        out.append(Item(id: "t-browser", title: "Live Browser", subtitle: "Split Workspace · Dev server preview", icon: "safari") { app.openSplit(.browser) })
+        out.append(Item(id: "t-desktop", title: "Remote Desktop", subtitle: "Full-screen VNC", icon: "display") { app.showDesktop(follow: false) })
+        if app.automationAvailable {
+            out.append(Item(id: "t-auto", title: "Studio Automation", subtitle: "Contextual tool runner", icon: "gearshape.2") { app.showAutomationSheet = true })
+        }
+        if app.liveWorkAvailable {
+            out.append(Item(id: "t-lw", title: "Live Work", subtitle: "ChatGPT VPS browser workflow", icon: "globe") { app.showLiveWorkSheet = true })
+        }
         guard !q.isEmpty else { return out }
         let needle = q.lowercased()
         return out.filter { $0.title.lowercased().contains(needle) || $0.subtitle.lowercased().contains(needle) }

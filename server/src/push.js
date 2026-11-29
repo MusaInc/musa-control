@@ -123,6 +123,7 @@ export function createPush(cfg, db, events, agents, { transport, relay, relayTok
       case "agent.approval": return "approvals";
       case "agent.done": return /\?\s*$/.test(String(ev.detail?.last || "").trim()) ? "input" : "completed";
       case "agent.error": return /retrying|reconnect|stream disconnected/i.test(ev.title) ? null : "failed";
+      case "agent.crashed": return "failed";
       case "build.finished": case "ci.finished": return "builds";
       case "server.alert": return "server";
       default: return null;

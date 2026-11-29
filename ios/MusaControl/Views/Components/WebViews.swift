@@ -66,6 +66,8 @@ final class PreviewSchemeHandler: NSObject, WKURLSchemeHandler {
 final class PreviewController: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     var console: [String] = []
     var loading = false
+    var canGoBack = false
+    var canGoForward = false
     var title = ""
     var error: String?
     @ObservationIgnored weak var webView: WKWebView?
@@ -74,8 +76,13 @@ final class PreviewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         if let s = message.body as? String { console.append(s); if console.count > 300 { console.removeFirst(console.count - 300) } }
     }
     func reload() { webView?.reload() }
+    func goBack() { webView?.goBack() }
+    func goForward() { webView?.goForward() }
     func webView(_ w: WKWebView, didStartProvisionalNavigation n: WKNavigation!) { loading = true; error = nil }
-    func webView(_ w: WKWebView, didFinish n: WKNavigation!) { loading = false; title = w.title ?? "" }
+    func webView(_ w: WKWebView, didFinish n: WKNavigation!) {
+        loading = false; title = w.title ?? ""
+        canGoBack = w.canGoBack; canGoForward = w.canGoForward
+    }
     func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { loading = false; error = e.localizedDescription }
     func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { loading = false; error = e.localizedDescription }
 

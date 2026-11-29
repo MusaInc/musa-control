@@ -18,3 +18,4 @@ iPad app (SwiftUI)  ──HTTPS (device token)──▶  Caddy /control/*  ─�
   dispatch with `testflight: true` to upload a signed build.
 * `deploy/` – systemd unit, Caddy route snippet and its installer.
 * `docs/` – architecture, testing and limitations.
+* [Studio automation](docs/STUDIO_AUTOMATION.md) – architecture, tool SDK, pilot rollout and the phased roadmap.

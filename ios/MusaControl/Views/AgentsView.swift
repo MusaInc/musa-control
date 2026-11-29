@@ -2,25 +2,31 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 import SwiftTerm
+import UIKit
 
 /// The centre of Musa Control: every Claude Code, Codex and Gemini session,
 /// with a unified real-time conversation showing everything the agent does.
 struct AgentsView: View {
     @Environment(AppModel.self) private var app
     @State private var filter = "live"
+    @State private var projectFilter: String? = nil
+    @State private var renamingAgent: Agent?
+    @State private var renameText = ""
 
     var list: [Agent] {
+        let byProject = projectFilter == nil ? app.agents : app.agents.filter { $0.project == projectFilter }
         switch filter {
-        case "live": return app.agents.filter { $0.status != "ended" }
-        case "attention": return app.agents.filter { $0.status == "approval" || $0.status == "failed" }
-        default: return app.agents
+        case "live": return byProject.filter { $0.status != "ended" && !$0.isArchived }
+        case "attention": return byProject.filter { ($0.status == "approval" || $0.status == "failed") && !$0.isArchived }
+        case "archived": return byProject.filter { $0.isArchived }
+        default: return byProject.filter { !$0.isArchived }
         }
     }
 
     var body: some View {
         GeometryReader { geo in
-            let narrow = geo.size.width < 760
-            let listWidth = min(max(geo.size.width * 0.28, 270), 340)
+            let narrow = geo.size.width < 720
+            let listWidth = min(max(geo.size.width * 0.28, 268), 336)
             HStack(spacing: 0) {
                 if !narrow || app.focusedAgent == nil {
                     listColumn.frame(width: narrow ? geo.size.width : listWidth)
@@ -38,12 +44,12 @@ struct AgentsView: View {
                         } else {
                             VStack(spacing: 14) {
                                 EmptyNote(
-                                    icon: "sparkles",
-                                    text: "Choose an agent",
-                                    detail: "Every Claude Code, Codex and Gemini session on this machine appears here — live messages, diffs, images, commands and desktop previews in one conversation."
+                                    icon: "bubble.left.and.bubble.right",
+                                    text: "Select a conversation",
+                                    detail: "Start or resume Claude Code, Codex or Gemini sessions. Live messages, diffs, images, commands and approvals stream in real time."
                                 )
-                                Button { app.launcherProject = nil; app.showLauncher = true } label: {
-                                    Label("New agent task", systemImage: "plus")
+                                Button { app.launcherProject = projectFilter ?? app.activeProjectId; app.showLauncher = true } label: {
+                                    Label("New conversation", systemImage: "plus")
                                 }
                                 .buttonStyle(.borderedProminent).tint(Theme.accent)
                             }
@@ -55,48 +61,147 @@ struct AgentsView: View {
             }
         }
         .background(Theme.bg)
+        .alert("Rename conversation", isPresented: Binding(get: { renamingAgent != nil }, set: { if !$0 { renamingAgent = nil } })) {
+            TextField("Conversation title", text: $renameText)
+            Button("Save") {
+                if let a = renamingAgent {
+                    let next = renameText
+                    Task { await app.renameAgent(a.id, to: next) }
+                }
+                renamingAgent = nil
+            }
+            Button("Cancel", role: .cancel) { renamingAgent = nil }
+        }
         .task {
             await app.refreshAgents()
             if app.focusedAgent == nil && !Device.isPhone {
-                app.focusedAgent = app.agents.first(where: { $0.status == "approval" })?.id
-                    ?? app.agents.first(where: { $0.isLive })?.id
-                    ?? app.agents.first?.id
+                app.focusedAgent = app.agents.first(where: { $0.status == "approval" && !$0.isArchived })?.id
+                    ?? app.agents.first(where: { $0.isLive && !$0.isArchived })?.id
+                    ?? app.agents.first(where: { !$0.isArchived })?.id
             }
         }
     }
 
     var listColumn: some View {
         @Bindable var app = app
+        let runningCount = app.agents.filter { $0.isLive && !$0.isArchived }.count
         return VStack(spacing: 0) {
-            PanelHeader(icon: "sparkles", title: "Agents", subtitle: "\(app.agents.filter { $0.isLive }.count) running") {
-                IconButton(systemName: "plus", help: "New agent task (⇧⌘N)", tint: Theme.accent) {
-                    app.launcherProject = app.agent(app.focusedAgent)?.project
-                    app.showLauncher = true
+            PanelHeader(icon: "bubble.left.and.bubble.right", title: "Agents", subtitle: runningCount > 0 ? "\(runningCount) active" : nil) {
+                HStack(spacing: 2) {
+                    ConnectionDot().padding(.trailing, 4)
+                    IconButton(systemName: "safari", help: "Live Browser (⌃⌘B)", tint: app.splitTool == .browser ? Theme.accent : Theme.textDim) {
+                        app.openSplit(.browser)
+                    }
+                    IconButton(systemName: "display", help: "Remote Desktop (⌃⌘D)", tint: app.splitTool == .desktop ? Theme.accent : Theme.textDim) {
+                        if Device.isPhone { app.showDesktop(follow: false) } else { app.openSplit(.desktop) }
+                    }
+                    if app.automationAvailable || app.liveWorkAvailable {
+                        Menu {
+                            if app.liveWorkAvailable {
+                                Button { app.showLiveWorkSheet = true } label: { Label("Live Work (ChatGPT)", systemImage: "globe") }
+                            }
+                            if app.automationAvailable {
+                                Button { app.showAutomationSheet = true } label: { Label("Studio Automation", systemImage: "gearshape.2") }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle").font(.system(size: 15)).foregroundStyle(Theme.textDim).frame(width: 30, height: 30)
+                        }
+                    }
+                    IconButton(systemName: "plus", help: "New conversation (⇧⌘N)", tint: Theme.accent) {
+                        app.launcherProject = projectFilter ?? app.agent(app.focusedAgent)?.project ?? app.activeProjectId
+                        app.showLauncher = true
+                    }
+                    .accessibilityIdentifier("agents.new")
                 }
-                .accessibilityIdentifier("agents.new")
             }
-            Picker("Show", selection: $filter) {
-                Text("Running").tag("live")
-                Text("Needs you").tag("attention")
-                Text("All").tag("all")
+
+            // Shared project context filter + status filter
+            VStack(spacing: 6) {
+                if !app.projects.isEmpty {
+                    HStack(spacing: 6) {
+                        Menu {
+                            Button("All projects") { projectFilter = nil }
+                            Divider()
+                            ForEach(app.projects) { p in
+                                Button {
+                                    projectFilter = p.id
+                                    app.filesProject = p.id
+                                    app.workspace.open(project: p.id)
+                                } label: {
+                                    Label(p.name, systemImage: p.icon)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: app.project(projectFilter)?.icon ?? "folder")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.accent)
+                                Text(app.project(projectFilter)?.name ?? "All projects")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(Theme.text)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(Theme.textFaint)
+                            }
+                            .padding(.horizontal, 9).frame(height: 26)
+                            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        Spacer()
+                        if let pid = projectFilter {
+                            Button { app.openGitBuilds(project: pid) } label: {
+                                Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(Theme.textDim)
+                            }
+                            .buttonStyle(.plain).help("Git & Builds")
+                        }
+                    }
+                }
+
+                Picker("Show", selection: $filter) {
+                    Text("Active").tag("live")
+                    Text("Needs you").tag("attention")
+                    Text("All").tag("all")
+                    Text("Archived").tag("archived")
+                }
+                .pickerStyle(.segmented)
             }
-            .pickerStyle(.segmented)
             .padding(.horizontal, 12).padding(.vertical, 8)
 
             List(list, selection: $app.focusedAgent) { a in
                 AgentRow(agent: a).tag(a.id)
+                    .opacity(a.isArchived ? 0.65 : 1)
                     .listRowBackground(app.focusedAgent == a.id ? Theme.hover : Theme.surface)
                     .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
                     .listRowSeparatorTint(Theme.line)
                     .accessibilityIdentifier("agentrow.\(a.id)")
+                    .contextMenu {
+                        Button {
+                            renamingAgent = a
+                            renameText = a.title
+                        } label: { Label("Rename…", systemImage: "pencil") }
+                        Button {
+                            Task { await app.archiveAgent(a.id, archived: !a.isArchived) }
+                        } label: { Label(a.isArchived ? "Unarchive" : "Archive", systemImage: a.isArchived ? "tray.and.arrow.up" : "archivebox") }
+                        if let t = a.tmux?.session {
+                            Button { app.attachTerminal(t) } label: { Label("Open in Terminal", systemImage: "terminal") }
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button {
+                            Task { await app.archiveAgent(a.id, archived: !a.isArchived) }
+                        } label: {
+                            Label(a.isArchived ? "Unarchive" : "Archive", systemImage: a.isArchived ? "tray.and.arrow.up" : "archivebox")
+                        }
+                        .tint(Theme.accent)
+                    }
             }
             .listStyle(.plain).scrollContentBackground(.hidden)
             .overlay {
                 if list.isEmpty {
                     EmptyNote(
-                        icon: "sparkles",
-                        text: filter == "attention" ? "Nothing needs you" : "No agents",
-                        detail: "Start one with + above (⇧⌘N)."
+                        icon: filter == "archived" ? "archivebox" : "sparkles",
+                        text: filter == "attention" ? "Nothing needs you" : filter == "archived" ? "No archived sessions" : "No conversations",
+                        detail: filter == "archived" ? "Swipe left on any session to archive it." : "Start one with + above (⇧⌘N)."
                     )
                 }
             }
@@ -123,13 +228,15 @@ struct BackBar: View {
     }
 }
 
-/// One agent's unified real-time conversation + contextual actions + composer.
+/// One agent's unified real-time conversation + contextual split actions + composer.
 struct AgentDetail: View {
     let agent: Agent
     var onBack: (() -> Void)? = nil
     @Environment(AppModel.self) private var app
     @State private var confirmEnd = false
     @State private var showScreenSheet = false
+    @State private var showRename = false
+    @State private var renameText = ""
     @State private var error: String?
     @State private var titleExpanded = false
 
@@ -155,10 +262,15 @@ struct AgentDetail: View {
             AgentComposer(agent: agent)
         }
         .background(Theme.bg)
+        .alert("Rename conversation", isPresented: $showRename) {
+            TextField("Title", text: $renameText)
+            Button("Save") { Task { await app.renameAgent(agent.id, to: renameText) } }
+            Button("Cancel", role: .cancel) {}
+        }
         .sheet(isPresented: $showScreenSheet) {
             VStack(spacing: 0) {
                 HStack {
-                    Text("\(agent.agentName) · Live Screen").font(Theme.title)
+                    Text("\(agent.agentName) · Terminal Screen").font(Theme.title)
                     Spacer()
                     if let t = agent.tmux?.session {
                         Button("Open in Terminal") { showScreenSheet = false; app.attachTerminal(t) }
@@ -176,7 +288,7 @@ struct AgentDetail: View {
             Button("End session", role: .destructive) {
                 act { _ = try await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/end", ["confirm": true], as: OK.self) }
             }
-        } message: { Text("Stops the agent and closes its tmux session. Its transcript and history stay on the server.") }
+        } message: { Text("Stops the agent process. Its conversation history stays saved on the server.") }
     }
 
     var header: some View {
@@ -185,7 +297,7 @@ struct AgentDetail: View {
                 Image(systemName: agent.icon)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(agent.tint)
-                    .frame(width: 38, height: 38)
+                    .frame(width: 36, height: 36)
                     .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10))
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -200,6 +312,9 @@ struct AgentDetail: View {
                         if let m = agent.model {
                             Text("·").foregroundStyle(Theme.textFaint)
                             Text(m).font(.system(size: 12)).foregroundStyle(Theme.textFaint).lineLimit(1)
+                        }
+                        if let e = agent.effort, !e.isEmpty {
+                            Text("(\(e))").font(.system(size: 11.5)).foregroundStyle(Theme.textFaint)
                         }
                     }
                     Text(agent.title)
@@ -230,7 +345,7 @@ struct AgentDetail: View {
                     } else if !agent.isLive, let sid = agent.sessionId, let p = agent.project {
                         Button {
                             act {
-                                let r = try await app.client.send("POST", "/api/agents", ["agent": agent.agent, "project": p, "resume": sid], as: LaunchResult.self)
+                                let r = try await app.client.send("POST", "/api/agents", ["agent": agent.agent, "project": p, "resume": sid, "runtime": "structured"], as: LaunchResult.self)
                                 if let k = r.sessionKey { app.focusedAgent = k }
                             }
                         } label: {
@@ -242,13 +357,25 @@ struct AgentDetail: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if !Device.isPhone {
+                        IconButton(systemName: "safari", help: "Split Live Browser (⌃⌘B)", tint: app.splitTool == .browser ? Theme.accent : Theme.textDim) {
+                            app.openSplit(.browser)
+                        }
+                        IconButton(systemName: "display", help: "Split Remote Desktop (⌃⌘V)", tint: app.splitTool == .desktop ? Theme.accent : Theme.textDim) {
+                            app.openSplit(.desktop)
+                        }
+                        IconButton(systemName: "doc.text", help: "Split Code Editor (⌃⌘E)", tint: app.splitTool == .files ? Theme.accent : Theme.textDim) {
+                            app.openSplit(.files)
+                        }
+                    } else {
+                        IconButton(systemName: "display", help: "Remote Desktop") {
+                            app.showDesktop(follow: false)
+                        }
+                    }
                     if let p = agent.project {
                         IconButton(systemName: "arrow.triangle.branch", help: "Git & Builds") {
                             app.openGitBuilds(project: p)
                         }
-                    }
-                    IconButton(systemName: "display", help: "Remote Desktop (⌃⌘D)") {
-                        app.showDesktop(follow: false)
                     }
                     moreMenu
                 }
@@ -278,7 +405,7 @@ struct AgentDetail: View {
         case "working": return agent.lastEvent.map { stepTitleText($0.title) } ?? "Working"
         case "paused": return "Paused — resume to continue"
         case "idle": return "Idle — ready for instructions"
-        case "exited": return "Exited (tmux kept)"
+        case "exited": return "Exited"
         case "failed": return agent.statusText
         default: return "Ended · last active \(Fmt.ago(agent.lastActivity)) ago"
         }
@@ -287,17 +414,28 @@ struct AgentDetail: View {
 
     var moreMenu: some View {
         Menu {
+            Button {
+                renameText = agent.title
+                showRename = true
+            } label: { Label("Rename conversation…", systemImage: "pencil") }
+            Button {
+                Task { await app.archiveAgent(agent.id, archived: !agent.isArchived) }
+            } label: { Label(agent.isArchived ? "Unarchive conversation" : "Archive conversation", systemImage: agent.isArchived ? "tray.and.arrow.up" : "archivebox") }
+            Divider()
+            if !Device.isPhone {
+                Button { app.openSplit(.terminal) } label: { Label("Split Terminal", systemImage: "terminal") }
+            }
             if let t = agent.tmux?.session {
                 Button { app.attachTerminal(t) } label: { Label("Open in Terminal", systemImage: "terminal") }
             }
-            if agent.controllable || agent.agent == "gemini" {
+            if agent.tmux != nil || agent.agent == "gemini" {
                 Button { showScreenSheet = true } label: { Label("View live terminal screen", systemImage: "rectangle.and.text.magnifyingglass") }
             }
             if let p = agent.project {
                 Button { app.openWorkspace(p) } label: { Label("Browse project files", systemImage: "folder") }
                 Button { app.openGitBuilds(project: p) } label: { Label("Git & Builds", systemImage: "arrow.triangle.branch") }
             }
-            Button { app.showDesktop(follow: false) } label: { Label("Remote Desktop", systemImage: "display") }
+            Button { app.showDesktop(follow: false) } label: { Label("Full-Screen Remote Desktop", systemImage: "display") }
             if let sid = agent.sessionId {
                 Button { UIPasteboard.general.string = sid } label: { Label("Copy session ID", systemImage: "doc.on.doc") }
             }
@@ -316,8 +454,7 @@ struct AgentDetail: View {
     }
 }
 
-/// The unified chronological conversation feed. Automatically reloads history
-/// on reconnect or foreground return so no events are ever missed.
+/// The unified chronological conversation feed with live token streaming.
 struct AgentTimeline: View {
     let agent: Agent
     @Environment(AppModel.self) private var app
@@ -349,10 +486,13 @@ struct AgentTimeline: View {
         let feed = Feed.build(items)
         let latestMessage = items.last(where: { $0.kind == "agent.message" })?.stableId
         let latestDesktop = items.last(where: { Feed.isDesktop($0) })?.stableId
+        let liveStream = app.streamingText[agent.id] ?? ""
+        let liveThinking = app.streamingThinking[agent.id] ?? ""
+        let liveCmdOut = app.streamingCommandOutput[agent.id] ?? ""
         let runningCommandId: String? = {
             guard agent.isLive && agent.status == "working" else { return nil }
             guard let last = items.last else { return nil }
-            if (last.kind == "agent.command" || last.kind == "agent.test"),
+            if (last.kind == "agent.command" || last.kind == "agent.test" || last.kind == "agent.git"),
                last.detail?["exitCode"]?.number == nil && (last.detail?["output"]?.string ?? "").isEmpty {
                 return last.stableId
             }
@@ -361,7 +501,7 @@ struct AgentTimeline: View {
 
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(feed) { entry in
                         FeedEntryView(
                             entry: entry,
@@ -373,12 +513,41 @@ struct AgentTimeline: View {
                         )
                         .id(entry.id)
                     }
-                    if agent.status == "working" {
+                    if !liveCmdOut.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Streaming output", systemImage: "terminal")
+                                .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.accent)
+                            LogBox(text: liveCmdOut, maxHeight: 200)
+                        }
+                        .padding(.vertical, 4)
+                        .id("stream-cmd")
+                    }
+                    if !liveThinking.isEmpty && liveStream.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Thinking…")
+                                .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.textDim)
+                        }
+                        .padding(.vertical, 4)
+                        .id("stream-think")
+                    }
+                    if !liveStream.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: agent.icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(agent.tint)
+                                Text(agent.agentName).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.textDim)
+                                ProgressView().controlSize(.mini)
+                            }
+                            MessageText(text: liveStream)
+                        }
+                        .padding(.vertical, 8)
+                        .id("stream-text")
+                    } else if agent.status == "working" {
                         LiveProgressRow(agent: agent).id("working-indicator")
                     }
                     Color.clear.frame(height: 12).id("bottom")
                 }
-                .padding(.horizontal, 18).padding(.vertical, 14)
+                .padding(.horizontal, 20).padding(.vertical, 14)
                 .frame(maxWidth: 880, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
@@ -387,6 +556,9 @@ struct AgentTimeline: View {
             })
             .onChange(of: items.count) { _, _ in
                 if following { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) } }
+            }
+            .onChange(of: liveStream.count) { _, _ in
+                if following { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: loaded) { _, l in
                 if l { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -408,7 +580,7 @@ struct AgentTimeline: View {
             }
         }
         .overlay {
-            if items.isEmpty {
+            if items.isEmpty && liveStream.isEmpty {
                 if loaded {
                     EmptyNote(icon: "text.bubble", text: "No activity yet", detail: "Messages, code changes, images, commands and visualisations appear here in real time.")
                 } else {
@@ -417,7 +589,7 @@ struct AgentTimeline: View {
             }
         }
         .fullScreenCover(item: $inspection) { item in
-            FullScreenInspector(item: item)
+            FullScreenInspector(item: item, agent: agent)
         }
         .task(id: agent.id) { await reload() }
         .onChange(of: app.reconnectTick) { _, _ in Task { await reload() } }
@@ -448,7 +620,7 @@ struct AgentScreen: View {
                     ScreenMirror(text: text)
                 }
             } else if !controllable {
-                EmptyNote(icon: "eye.slash", text: "Not running in tmux", detail: "This session was started outside tmux, so its screen can't be mirrored. Its conversation history is still recorded.")
+                EmptyNote(icon: "eye.slash", text: "Not running in tmux", detail: "This session runs in native structured mode or outside tmux. Its full activity is shown in the conversation.")
             } else if let text {
                 ScreenMirror(text: text)
             } else {
@@ -485,7 +657,9 @@ struct ScreenMirror: UIViewRepresentable {
     final class Coordinator { var last = "" }
 }
 
-/// Send instructions (and images/files) to a tmux-hosted agent.
+/// Modern AI message composer: multiline, image/file attachments, clipboard image
+/// paste, @file references, model/effort selection, queued follow-ups, interrupt,
+/// and configurable Enter behaviour.
 struct AgentComposer: View {
     let agent: Agent
     @Environment(AppModel.self) private var app
@@ -494,60 +668,205 @@ struct AgentComposer: View {
     @State private var attachments: [(name: String, path: String)] = []
     @State private var photo: PhotosPickerItem?
     @State private var importing = false
+    @State private var showFileRef = false
+    @State private var fileQuery = ""
+    @State private var fileMatches: [SearchResult] = []
     @State private var error: String?
     @FocusState private var focused: Bool
+    @AppStorage("composer.enterToSend") private var enterToSend = false
+
+    private var catalog: ProviderModelCatalog? { app.providerModels[agent.agent] }
+    private var draftKey: String { "composer.draft.\(agent.id)" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            // Queued follow-up instructions bar
+            if let queued = agent.queued, !queued.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Queued follow-ups (\(queued.count))")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.textFaint)
+                    ForEach(queued) { q in
+                        HStack(spacing: 8) {
+                            Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(Theme.accent)
+                            Text(q.text).font(.system(size: 12.5)).foregroundStyle(Theme.textDim).lineLimit(1)
+                            Spacer()
+                            Button {
+                                Task {
+                                    _ = try? await app.client.send("DELETE", "/api/agents/\(agent.id.pathSegment)/queue/\(q.id)", [:], as: QueueResponse.self)
+                                    await app.refreshAgents()
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundStyle(Theme.textFaint)
+                            }.buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Theme.raised, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+
+            // Attachment pills with remove button
             if !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(attachments, id: \.path) { a in
-                            Pill(text: "📎 " + a.name, color: Theme.accent)
+                            HStack(spacing: 4) {
+                                Text("📎 " + a.name).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.accent)
+                                Button { attachments.removeAll { $0.path == a.path } } label: {
+                                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.textFaint)
+                                }.buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Theme.accent.opacity(0.12), in: Capsule())
                         }
                     }
                 }
             }
+
             if let error { Text(error).font(Theme.caption).foregroundStyle(Theme.red) }
-            HStack(alignment: .bottom, spacing: 8) {
-                PhotosPicker(selection: $photo, matching: .images) {
-                    Image(systemName: "photo").font(.system(size: 15)).foregroundStyle(Theme.textDim).frame(width: 32, height: 36)
-                }
-                .disabled(!agent.controllable)
 
-                Button { importing = true } label: {
-                    Image(systemName: "paperclip").font(.system(size: 15)).foregroundStyle(Theme.textDim).frame(width: 32, height: 36)
-                }
-                .buttonStyle(.plain).disabled(!agent.controllable)
-
+            // Main input container
+            VStack(spacing: 6) {
                 TextField(
                     agent.controllable
-                        ? (agent.status == "approval" ? "Answer the approval request above first" : (Device.isPhone ? "Message \(agent.agentName)…" : "Message \(agent.agentName)…  (⌘↩ to send)"))
-                        : "Read-only — session isn't running in tmux",
+                        ? (agent.status == "approval"
+                           ? "Answer the approval request above first"
+                           : agent.status == "working"
+                             ? "Queue a follow-up instruction…"
+                             : (enterToSend ? "Message \(agent.agentName)… (↩ to send)" : "Message \(agent.agentName)… (⌘↩ to send)"))
+                        : "Read-only — session isn't controllable",
                     text: $text,
                     axis: .vertical
                 )
                 .lineLimit(1...8).font(.system(size: 15)).focused($focused)
-                .padding(.horizontal, 12).padding(.vertical, 9)
-                .background(Theme.bg, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line))
+                .onSubmit { if enterToSend { send() } }
                 .disabled(!agent.controllable)
                 .accessibilityIdentifier("agent.composer")
 
-                Button(action: send) {
-                    Image(systemName: sending ? "hourglass" : "arrow.up")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(Theme.onAccent)
-                        .frame(width: 36, height: 36)
-                        .background(canSend ? Theme.accent : Theme.textFaint, in: Circle())
+                HStack(spacing: 4) {
+                    PhotosPicker(selection: $photo, matching: .images) {
+                        Image(systemName: "photo").font(.system(size: 15)).foregroundStyle(Theme.textDim).frame(width: 30, height: 30)
+                    }
+                    .disabled(!agent.controllable)
+                    .help("Attach photo")
+
+                    Button { importing = true } label: {
+                        Image(systemName: "paperclip").font(.system(size: 15)).foregroundStyle(Theme.textDim).frame(width: 30, height: 30)
+                    }
+                    .buttonStyle(.plain).disabled(!agent.controllable)
+                    .help("Attach file")
+
+                    if UIPasteboard.general.hasImages {
+                        Button { pasteClipboardImage() } label: {
+                            Label("Paste image", systemImage: "doc.on.clipboard")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 8).frame(height: 26)
+                                .background(Theme.accent.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain).disabled(!agent.controllable)
+                    }
+
+                    if agent.project != nil {
+                        Button { showFileRef = true } label: {
+                            Image(systemName: "at").font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.textDim).frame(width: 30, height: 30)
+                        }
+                        .buttonStyle(.plain).disabled(!agent.controllable)
+                        .help("Reference project file")
+                    }
+
+                    // Model & effort quick picker
+                    if let catalog {
+                        Menu {
+                            Section("Model") {
+                                ForEach(catalog.models) { m in
+                                    Button {
+                                        Task { await app.updateAgentConfig(agent.id, model: m.id, effort: nil) }
+                                    } label: {
+                                        if agent.model == m.id { Label(m.label, systemImage: "checkmark") } else { Text(m.label) }
+                                    }
+                                }
+                            }
+                            if !catalog.efforts.isEmpty {
+                                Section("Reasoning Effort") {
+                                    ForEach(catalog.efforts, id: \.self) { e in
+                                        Button {
+                                            Task { await app.updateAgentConfig(agent.id, model: nil, effort: e) }
+                                        } label: {
+                                            if agent.effort == e { Label(e.capitalized, systemImage: "checkmark") } else { Text(e.capitalized) }
+                                        }
+                                    }
+                                }
+                            }
+                            Divider()
+                            Toggle("Enter to send", isOn: $enterToSend)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(agent.model ?? catalog.defaultModel)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Theme.textDim)
+                                    .lineLimit(1)
+                                if let e = agent.effort, !e.isEmpty {
+                                    Text("· \(e)").font(.system(size: 11)).foregroundStyle(Theme.textFaint)
+                                }
+                                Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(Theme.textFaint)
+                            }
+                            .padding(.horizontal, 8).frame(height: 26)
+                            .background(Theme.raised, in: Capsule())
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    // Inline interrupt when working
+                    if agent.controllable && agent.status == "working" {
+                        Button {
+                            Task {
+                                _ = try? await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/interrupt", [:], as: OK.self)
+                                await app.refreshAgents()
+                            }
+                        } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Theme.onAccent)
+                                .frame(width: 32, height: 32)
+                                .background(Theme.red, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Interrupt agent (⌘.)")
+                        .accessibilityLabel(Text("Interrupt agent"))
+                    }
+
+                    // Send or Queue button
+                    Button(action: send) {
+                        Image(systemName: sending ? "hourglass" : (agent.status == "working" ? "text.append" : "arrow.up"))
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundStyle(Theme.onAccent)
+                            .frame(width: 32, height: 32)
+                            .background(canSend ? Theme.accent : Theme.textFaint, in: Circle())
+                    }
+                    .buttonStyle(.plain).disabled(!canSend).keyboardShortcut(.return, modifiers: .command)
+                    .help(agent.status == "working" ? "Queue follow-up (⌘↩)" : "Send message (⌘↩)")
+                    .accessibilityLabel(Text(agent.status == "working" ? "Queue follow-up" : "Send message"))
                 }
-                .buttonStyle(.plain).disabled(!canSend).keyboardShortcut(.return, modifiers: .command)
-                .accessibilityLabel(Text("Send message"))
             }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(Theme.bg, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(focused ? Theme.accent.opacity(0.45) : Theme.line))
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .frame(maxWidth: 880).frame(maxWidth: .infinity)
         .background(Theme.surface)
         .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
+        .onAppear {
+            if text.isEmpty, let saved = UserDefaults.standard.string(forKey: draftKey), !saved.isEmpty { text = saved }
+            appendFileContext()
+        }
+        .onChange(of: text) { _, v in
+            if v.isEmpty { UserDefaults.standard.removeObject(forKey: draftKey) }
+            else { UserDefaults.standard.set(v, forKey: draftKey) }
+        }
+        .onChange(of: app.agentContextDrafts[agent.id]) { _, _ in appendFileContext() }
         .onChange(of: photo) { _, item in
             guard let item else { return }
             Task {
@@ -567,6 +886,54 @@ struct AgentComposer: View {
                 }
             }
         }
+        .popover(isPresented: $showFileRef) {
+            fileReferencePopover
+        }
+    }
+
+    private var fileReferencePopover: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(Theme.textFaint)
+                TextField("Search project files…", text: $fileQuery)
+                    .font(.system(size: 14))
+                    .onChange(of: fileQuery) { _, q in searchFiles(q) }
+            }
+            .padding(10).background(Theme.raised)
+            List(fileMatches.prefix(20), id: \.path) { m in
+                Button {
+                    text += (text.isEmpty || text.hasSuffix(" ") ? "" : " ") + "@\(m.path) "
+                    showFileRef = false
+                    focused = true
+                } label: {
+                    Label(m.path, systemImage: "doc.text").font(.system(size: 13)).lineLimit(1)
+                }
+                .buttonStyle(.plain)
+            }
+            .listStyle(.plain)
+        }
+        .frame(width: 340, height: 320)
+        .onAppear { searchFiles(fileQuery) }
+    }
+
+    private func searchFiles(_ q: String) {
+        guard let pid = agent.project else { return }
+        Task {
+            if let r = try? await app.client.get("/api/projects/\(pid.pathSegment)/search", ["q": q.isEmpty ? "." : q, "mode": "name"], as: SearchResponse.self) {
+                fileMatches = r.results
+            }
+        }
+    }
+
+    private func pasteClipboardImage() {
+        guard let img = UIPasteboard.general.image, let png = img.pngData() else { return }
+        Task { await upload(data: png, name: "clipboard-\(Int(Date().timeIntervalSince1970)).png") }
+    }
+
+    private func appendFileContext() {
+        guard let context = app.agentContextDrafts.removeValue(forKey: agent.id) else { return }
+        text += (text.isEmpty ? "" : "\n\n") + context
+        focused = true
     }
 
     var canSend: Bool {
@@ -583,16 +950,23 @@ struct AgentComposer: View {
 
     func send() {
         guard canSend else { return }
-        var body = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !attachments.isEmpty {
-            body += "\n\nAttached files:\n" + attachments.map { "- \($0.path)" }.joined(separator: "\n")
-        }
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attPayload = attachments.map { ["name": $0.name, "path": $0.path] }
+        let shouldQueue = agent.status == "working" && !agent.isStructured
+        let endpoint = shouldQueue ? "/api/agents/\(agent.id.pathSegment)/queue" : "/api/agents/\(agent.id.pathSegment)/send"
         sending = true; error = nil
         Task {
             defer { sending = false }
             do {
-                _ = try await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/send", ["text": body], as: OK.self)
+                let payload: [String: Any] = ["text": body, "attachments": attPayload]
+                if shouldQueue {
+                    _ = try await app.client.send("POST", endpoint, payload, as: QueueResponse.self)
+                } else {
+                    _ = try await app.client.send("POST", endpoint, payload, as: OK.self)
+                }
                 text = ""; attachments = []
+                UserDefaults.standard.removeObject(forKey: draftKey)
+                await app.refreshAgents()
             } catch { self.error = error.localizedDescription }
         }
     }

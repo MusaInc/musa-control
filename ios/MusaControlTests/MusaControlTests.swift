@@ -168,8 +168,9 @@ final class LayoutTests: XCTestCase {
         if case .single(let v) = feed[3] { XCTAssertEqual(v.kind, "visual.output") } else { XCTFail("visual artifacts stay standalone") }
     }
 
-    func testNavigationIncludesStudioToolsAfterExistingSections() {
-        XCTAssertEqual(AppSection.allCases, [.agents, .terminal, .files, .settings, .automation])
+    func testNavigationRestrictsToFourPrimarySections() {
+        XCTAssertEqual(AppSection.allCases, [.agents, .terminal, .files, .settings])
+        XCTAssertEqual(AppSection.agents.title, "Agents")
     }
 }
 

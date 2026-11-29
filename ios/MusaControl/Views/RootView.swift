@@ -29,6 +29,8 @@ struct RootView: View {
         .sheet(isPresented: $app.showLauncher) { AgentLauncher(initialProject: app.launcherProject) }
         .sheet(isPresented: $app.showSwitcher) { QuickSwitcher() }
         .sheet(isPresented: $app.showQuickOpen) { QuickOpenSheet() }
+        .sheet(isPresented: $app.showAutomationSheet) { ContextualAutomationSheet() }
+        .sheet(isPresented: $app.showLiveWorkSheet) { ContextualLiveWorkSheet() }
         .fullScreenCover(isPresented: $app.showFullScreenDesktop) {
             FullScreenDesktopCover()
         }
@@ -127,7 +129,7 @@ struct NavigationRail: View {
 
     func railItem(_ section: AppSection) -> some View {
         let selected = app.section == section
-        let badge = section == .agents ? waitingCount : section == .automation ? app.automationRunning : 0
+        let badge = section == .agents ? waitingCount : 0
         return Button {
             app.go(section)
         } label: {
@@ -170,7 +172,7 @@ struct NavigationRail: View {
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
         .help(section.title)
-        .accessibilityLabel(Text(badge > 0 ? "\(section.title), \(badge) \(section == .automation ? "running" : "waiting")" : section.title))
+        .accessibilityLabel(Text(badge > 0 ? "\(section.title), \(badge) waiting" : section.title))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("nav.\(section.rawValue)")
         .padding(.horizontal, expanded ? 8 : 0)
@@ -206,12 +208,52 @@ struct SectionContent: View {
 
     var body: some View {
         switch app.section {
-        case .agents: AgentsView()
+        case .agents:
+            ResizableSplitWorkspace {
+                AgentsView()
+            }
         case .terminal: TerminalSectionView()
         case .files: FilesSectionView()
         case .settings: SettingsView()
-        case .automation: AutomationView()
         }
+    }
+}
+
+/// Contextual Studio Automation sheet (opened from Agents/Projects rather than a separate nav section).
+struct ContextualAutomationSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("Studio Automation", systemImage: "gearshape.2").font(Theme.title)
+                Spacer()
+                Button("Done") { dismiss() }.font(Theme.label).keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 16).frame(height: 48).background(Theme.surface)
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+            AutomationView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Theme.bg)
+        .frame(minWidth: Device.isPhone ? nil : 820, minHeight: Device.isPhone ? nil : 640)
+    }
+}
+
+/// Contextual ChatGPT Live Work sheet (opened from Agents/Projects rather than a separate nav section).
+struct ContextualLiveWorkSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("Live Work", systemImage: "globe").font(Theme.title)
+                Spacer()
+                Button("Done") { dismiss() }.font(Theme.label).keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 16).frame(height: 48).background(Theme.surface)
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+            LiveWorkPanel().frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Theme.bg)
+        .frame(minWidth: Device.isPhone ? nil : 860, minHeight: Device.isPhone ? nil : 660)
     }
 }
 

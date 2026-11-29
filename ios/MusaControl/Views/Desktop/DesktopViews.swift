@@ -10,6 +10,7 @@ struct DesktopPane: View {
     @Environment(AppModel.self) private var app
     @Environment(DesktopStore.self) private var desk
     @State private var confirmControl = false
+    @State private var controlError: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,12 +25,20 @@ struct DesktopPane: View {
         }
         .background(Color(Theme.terminalBg))
         .confirmationDialog("Control display :\(desk.display)?", isPresented: $confirmControl, titleVisibility: .visible) {
-            Button("Take control") { desk.setControl(true); desk.focusKeyboard() }
+            Button("Take control") {
+                Task {
+                    do { try await app.enableDesktopControl() }
+                    catch { controlError = error.localizedDescription }
+                }
+            }
         } message: {
             Text(desk.currentDisplay?.native == true
                  ? "This desktop is shared with the Live Work agents. Your clicks and keys go to the same browser they use."
                  : "Your input goes straight to the program drawing on this display.")
         }
+        .alert("Desktop control", isPresented: Binding(get: { controlError != nil }, set: { if !$0 { controlError = nil } })) {
+            Button("OK") { controlError = nil }
+        } message: { Text(controlError ?? "") }
     }
 
     var connecting: some View {
@@ -83,10 +92,31 @@ struct DesktopPane: View {
             modeToggle
             Spacer(minLength: 4)
             if chrome == .full && desk.control { inputButtons }
+            if let target = app.agent(app.focusedAgent), target.controllable {
+                IconButton(systemName: "camera", help: "Capture & send desktop screenshot to \(target.agentName)") {
+                    captureAndSend(to: target)
+                }
+            }
             zoomMenu
-            if !Device.isPhone { layoutButtons }
-            IconButton(systemName: "xmark", help: "Close Remote Desktop (⌃⌘D)") { desk.close() }
-                .accessibilityIdentifier("desktop.close")
+            if !Device.isPhone {
+                IconButton(
+                    systemName: app.showFullScreenDesktop ? "rectangle.split.2x1" : "arrow.up.left.and.arrow.down.right",
+                    help: app.showFullScreenDesktop ? "Show in Split Workspace" : "Full-Screen Remote Desktop (⌃⌘D)"
+                ) {
+                    if app.showFullScreenDesktop {
+                        app.showFullScreenDesktop = false
+                        app.openSplit(.desktop)
+                    } else {
+                        app.showFullScreenDesktop = true
+                    }
+                }
+            }
+            IconButton(systemName: "xmark", help: "Close Remote Desktop (⌃⌘D)") {
+                desk.close()
+                app.showFullScreenDesktop = false
+                if app.splitTool == .desktop { app.closeSplit() }
+            }
+            .accessibilityIdentifier("desktop.close")
         }
         .padding(.horizontal, 4).frame(height: 34)
         .background(Theme.surface)
@@ -139,6 +169,24 @@ struct DesktopPane: View {
             Toggle("Open when an agent uses the browser", isOn: Binding(get: { desk.followAgents }, set: { desk.followAgents = $0 }))
         } label: { Image(systemName: desk.zoom == 0 ? "arrow.up.left.and.down.right.magnifyingglass" : "plus.magnifyingglass").font(.system(size: 14, weight: .medium)).frame(width: 32, height: 32) }
         .help("Zoom, quality and reconnect")
+    }
+
+    private func captureAndSend(to agent: Agent) {
+        Task {
+            guard let img = await desk.snapshot(), let png = img.pngData() else {
+                controlError = "Couldn't capture Remote Desktop screenshot."
+                return
+            }
+            let name = "desktop-\(desk.display)-\(Int(Date().timeIntervalSince1970)).png"
+            do {
+                let up = try await app.client.upload("/api/attachments", query: ["project": agent.project ?? "musa-control", "name": name], data: png, as: [String: String].self)
+                if let p = up["path"] {
+                    _ = try await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/send", ["text": "Remote Desktop screenshot (display :\(desk.display)):", "attachments": [["name": name, "path": p]]], as: OK.self)
+                }
+            } catch {
+                controlError = error.localizedDescription
+            }
+        }
     }
 
     var layoutButtons: some View {

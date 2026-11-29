@@ -2,10 +2,11 @@ import SwiftUI
 import Observation
 import UIKit
 
-/// The core sections of Musa Control. Git, builds, remote desktop and
-/// visualisations live contextually inside Agents and Files.
+/// The four primary sections of Musa Control. Projects act as shared context
+/// across every section; Live Browser, Remote Desktop, Git/Builds and Studio
+/// Automation open contextually or in a resizable split panel.
 enum AppSection: String, CaseIterable, Identifiable, Codable {
-    case agents, terminal, files, settings, automation
+    case agents, terminal, files, settings
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -13,16 +14,51 @@ enum AppSection: String, CaseIterable, Identifiable, Codable {
         case .terminal: return "Terminal"
         case .files: return "Files"
         case .settings: return "Settings"
-        case .automation: return "Tools"
         }
     }
     var icon: String {
         switch self {
-        case .agents: return "sparkles"
+        case .agents: return "bubble.left.and.bubble.right"
         case .terminal: return "terminal"
         case .files: return "folder"
         case .settings: return "gearshape"
-        case .automation: return "gearshape.2"
+        }
+    }
+}
+
+/// Secondary tool displayed beside an agent conversation in a resizable split panel on iPad.
+enum SplitTool: Equatable, Identifiable {
+    case browser
+    case desktop
+    case files
+    case terminal
+    case image(InspectionImage)
+
+    var id: String {
+        switch self {
+        case .browser: return "browser"
+        case .desktop: return "desktop"
+        case .files: return "files"
+        case .terminal: return "terminal"
+        case .image(let img): return "image-\(img.id)"
+        }
+    }
+    var title: String {
+        switch self {
+        case .browser: return "Live Browser"
+        case .desktop: return "Remote Desktop"
+        case .files: return "Code Editor"
+        case .terminal: return "Terminal"
+        case .image(let img): return img.title
+        }
+    }
+    var icon: String {
+        switch self {
+        case .browser: return "safari"
+        case .desktop: return "display"
+        case .files: return "doc.text"
+        case .terminal: return "terminal"
+        case .image: return "photo"
         }
     }
 }
@@ -60,16 +96,31 @@ final class AppModel {
     var overview: Overview?
     var projects: [Project] = []
     var agents: [Agent] = []
+    var providerModels: [String: ProviderModelCatalog] = [:]
     var liveEvents: [TimelineEvent] = []      // newest last, bounded
+    var streamingText: [String: String] = [:]          // sessionId → live assistant token buffer
+    var streamingThinking: [String: String] = [:]      // sessionId → live reasoning delta buffer
+    var streamingCommandOutput: [String: String] = [:] // sessionId → live command stdout buffer
     var automationRunning = 0
-    private var automationAvailable = false
+    var automationAvailable = false
+    var liveWorkAvailable = false
     var eventTick = 0                          // bumps on every live event
     var banner: TimelineEvent?
 
     // Navigation: Agents at the centre, with Terminal, Files and Settings.
     let workspace: WorkspaceStore
     let desktop: DesktopStore
-    var section: AppSection = .agents
+    let chatBrowser: NativeChatBrowser
+    var section: AppSection = .agents {
+        didSet { if !fixtures { UserDefaults.standard.set(section.rawValue, forKey: "nav.section") } }
+    }
+    var splitTool: SplitTool?
+    var splitRatio: Double = UserDefaults.standard.object(forKey: "nav.splitRatio") as? Double ?? 0.52 {
+        didSet { UserDefaults.standard.set(splitRatio, forKey: "nav.splitRatio") }
+    }
+    var showAutomationSheet = false
+    var showLiveWorkSheet = false
+    var agentContextDrafts: [String: String] = [:]
     var sidebarExpanded: Bool = UserDefaults.standard.object(forKey: "nav.sidebarExpanded") as? Bool ?? false {
         didSet { UserDefaults.standard.set(sidebarExpanded, forKey: "nav.sidebarExpanded") }
     }
@@ -77,12 +128,17 @@ final class AppModel {
     var gitBuildsSheet: ProjectSheetItem?
     var showFullScreenDesktop = false
     var workspaceProject: String? { workspace.projectId }
+    var activeProjectId: String? {
+        agent(focusedAgent)?.project ?? filesProject ?? workspace.projectId ?? projects.first(where: { ($0.activeAgents ?? 0) > 0 })?.id ?? projects.first?.id
+    }
     var focusedAgent: String? {
         didSet {
             if !fixtures { UserDefaults.standard.set(focusedAgent, forKey: focusedAgentKey) }
         }
     }
-    var filesProject: String?
+    var filesProject: String? {
+        didSet { if !fixtures { UserDefaults.standard.set(filesProject, forKey: MachineStore.scoped("filesProject", activeMachine?.id)) } }
+    }
     var showLauncher = false
     var launcherProject: String?
     var showSwitcher = false
@@ -103,6 +159,7 @@ final class AppModel {
     init() {
         workspace = WorkspaceStore()
         desktop = DesktopStore()
+        chatBrowser = NativeChatBrowser()
         let args = ProcessInfo.processInfo.arguments
         let fx = args.contains("-UITestFixtures")
         fixtures = fx
@@ -119,7 +176,11 @@ final class AppModel {
         // SSH machines get their real (tunnel) address in connect().
         let base = active?.kind == .relay ? CloudAuth.machineBase(active?.cloudId ?? "") : url
         client = GatewayClient(base: base, token: token, transport: fx ? FixtureTransport() : nil)
-        if !fx { focusedAgent = UserDefaults.standard.string(forKey: MachineStore.scoped("focusedAgent", active?.id)) }
+        if !fx {
+            focusedAgent = UserDefaults.standard.string(forKey: MachineStore.scoped("focusedAgent", active?.id))
+            filesProject = UserDefaults.standard.string(forKey: MachineStore.scoped("filesProject", active?.id))
+            if let raw = UserDefaults.standard.string(forKey: "nav.section"), let saved = AppSection(rawValue: raw) { section = saved }
+        }
         if fx, let i = args.firstIndex(of: "-project"), i + 1 < args.count { workspace.open(project: args[i + 1]); filesProject = args[i + 1] }
         if fx, let i = args.firstIndex(of: "-section"), i + 1 < args.count, let s = AppSection(rawValue: args[i + 1]) { section = s }
         if fx, let i = args.firstIndex(of: "-sheet"), i + 1 < args.count { sheet = AppSheet(rawValue: args[i + 1]) }
@@ -203,7 +264,10 @@ final class AppModel {
         machines = MachineStore.all
         activeMachine = m
         overview = nil; projects = []; agents = []; liveEvents = []; followFocus = nil; focusedAgent = nil
+        streamingText = [:]; streamingThinking = [:]; streamingCommandOutput = [:]
+        splitTool = nil; agentContextDrafts = [:]
         desktop.teardown()
+        chatBrowser.clearBinding()
         workspace.open(project: nil); filesProject = nil
         if let u = m.url, let url = URL(string: u) { serverURL = url }
         client = GatewayClient(base: m.kind == .relay ? CloudAuth.machineBase(m.cloudId ?? "") : (URL(string: m.url ?? "") ?? serverURL), token: m.token)
@@ -243,9 +307,11 @@ final class AppModel {
             }
             let connection = try await client.get("/api/me", as: Me.self)
             automationAvailable = connection.capabilities?.automation == true
+            liveWorkAvailable = connection.capabilities?.liveWork == true
             automationRunning = 0
             phase = .ready
             await refreshAll()
+            Task { await refreshProviderModels() }
             if workspace.projectId == nil || project(workspace.projectId) == nil, let first = projects.first(where: { ($0.activeAgents ?? 0) > 0 }) ?? projects.first { workspace.open(project: first.id) }
             if let p = pendingPreset { workspace.apply(p); pendingPreset = nil }
             if !fixtures, desktop.wasActive, !desktop.active { desktop.open(client: client, machine: activeMachine?.id) }
@@ -300,11 +366,19 @@ final class AppModel {
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                // SSE drives live updates; only perform a low-frequency safety sync
+                // (every 30s, or 12s while SSE is reconnecting) instead of aggressive polling.
+                let interval: UInt64 = (self?.streamState == .live) ? 30_000_000_000 : 12_000_000_000
+                try? await Task.sleep(nanoseconds: interval)
                 guard !Task.isCancelled else { return }
                 await self?.refreshAgents()
-                if self?.section != .automation { await self?.refreshAutomation() }
             }
+        }
+    }
+
+    func refreshProviderModels() async {
+        if let m = try? await client.get("/api/providers/models", as: [String: ProviderModelCatalog].self) {
+            providerModels = m
         }
     }
 
@@ -317,7 +391,11 @@ final class AppModel {
     }
     func refreshProjects() async { if let p = try? await client.get("/api/projects", as: [Project].self) { projects = p } }
     func refreshAgents() async { if let a = try? await client.get("/api/agents", as: [Agent].self) { agents = a } }
-    func refreshOverview() async { if let o = try? await client.get("/api/overview", as: Overview.self) { overview = o } }
+    func refreshOverview() async {
+        let connection = client
+        if let value = try? await connection.get("/api/overview", as: Overview.self),
+           !Task.isCancelled, connection === client { overview = value }
+    }
 
     private func refreshAutomation() async {
         guard automationAvailable else { return }
@@ -331,6 +409,33 @@ final class AppModel {
     // MARK: Events
 
     private func receive(_ ev: TimelineEvent) {
+        // High-frequency live streaming deltas update per-session buffers without bloating liveEvents.
+        if let sid = ev.session {
+            switch ev.kind {
+            case "agent.delta":
+                if let d = ev.detail?["delta"]?.string { streamingText[sid, default: ""] += d }
+                return
+            case "agent.thinking_delta":
+                if let d = ev.detail?["delta"]?.string { streamingThinking[sid, default: ""] += d }
+                return
+            case "agent.command_delta":
+                if let d = ev.detail?["delta"]?.string {
+                    let next = (streamingCommandOutput[sid] ?? "") + d
+                    streamingCommandOutput[sid] = next.count > 12000 ? String(next.suffix(12000)) : next
+                }
+                return
+            case "agent.message":
+                streamingText[sid] = nil
+                streamingThinking[sid] = nil
+            case "agent.command_done", "agent.command_failed", "agent.test":
+                streamingCommandOutput[sid] = nil
+            case "agent.done", "agent.error", "agent.stopped", "agent.ended", "agent.crashed":
+                streamingText[sid] = nil
+                streamingThinking[sid] = nil
+                streamingCommandOutput[sid] = nil
+            default: break
+            }
+        }
         if let id = ev.id { UserDefaults.standard.set(String(id), forKey: lastEventKey) }
         liveEvents.append(ev)
         if liveEvents.count > 600 { liveEvents.removeFirst(liveEvents.count - 600) }
@@ -339,7 +444,7 @@ final class AppModel {
         if !fixtures, ev.follow?["view"]?.string == "vnc", desktop.followAgents, !followPaused, !desktop.active {
             desktop.open(client: client, machine: activeMachine?.id, presentation: .full)
         }
-        if ev.kind.hasPrefix("agent.approval") || ev.kind == "agent.started" || ev.kind == "agent.ended" || ev.kind == "agent.done" {
+        if ev.kind.hasPrefix("agent.approval") || ev.kind == "agent.started" || ev.kind == "agent.ended" || ev.kind == "agent.done" || ev.kind == "agent.updated" || ev.kind == "agent.queue_changed" || ev.kind == "agent.crashed" {
             Task { await refreshAgents() }
         }
         if ev.notify == 1 {
@@ -390,17 +495,25 @@ final class AppModel {
     func openWorkspace(_ id: String) {
         workspace.open(project: id)
         filesProject = id
-        section = .files
+        if section == .agents && !Device.isPhone {
+            splitTool = .files
+        } else {
+            section = .files
+        }
         sheet = nil
         Task { _ = try? await client.send("POST", "/api/projects/\(id)/watch", ["minutes": 60], as: WatchState.self) }
     }
 
-    /// Open a file in Files (switching project if needed).
+    /// Open a file in Files (or in the split code editor beside the active conversation on iPad).
     func openFile(project: String, path: String, line: Int? = nil) {
         workspace.open(project: project)
         filesProject = project
         FilesState.shared.open(project: project, path: path, line: line)
-        section = .files
+        if section == .agents && !Device.isPhone {
+            splitTool = .files
+        } else {
+            section = .files
+        }
         sheet = nil
     }
 
@@ -424,8 +537,41 @@ final class AppModel {
         sheet = nil
         if let p = agent(id)?.project, project(p) != nil {
             workspace.open(project: p)
+            filesProject = p
             Task { _ = try? await client.send("POST", "/api/projects/\(p)/watch", ["minutes": 60], as: WatchState.self) }
         }
+    }
+
+    func openSplit(_ tool: SplitTool) {
+        if tool == .desktop && !desktop.active {
+            desktop.open(client: client, machine: activeMachine?.id, presentation: .split)
+        }
+        if section != .agents { section = .agents }
+        withAnimation(.snappy(duration: 0.22)) {
+            splitTool = (splitTool == tool) ? nil : tool
+        }
+    }
+
+    func closeSplit() {
+        withAnimation(.snappy(duration: 0.2)) { splitTool = nil }
+    }
+
+    func renameAgent(_ id: String, to title: String) async {
+        _ = try? await client.send("PATCH", "/api/agents/\(id.pathSegment)", ["title": title], as: Agent.self)
+        await refreshAgents()
+    }
+
+    func archiveAgent(_ id: String, archived: Bool) async {
+        _ = try? await client.send("PATCH", "/api/agents/\(id.pathSegment)", ["archived": archived], as: Agent.self)
+        await refreshAgents()
+    }
+
+    func updateAgentConfig(_ id: String, model: String?, effort: String?) async {
+        var body: [String: Any] = [:]
+        if let model { body["model"] = model }
+        if let effort { body["effort"] = effort }
+        _ = try? await client.send("PATCH", "/api/agents/\(id.pathSegment)", body, as: Agent.self)
+        await refreshAgents()
     }
 
     func showDesktop(follow: Bool) {
@@ -435,6 +581,29 @@ final class AppModel {
         if !follow {
             showFullScreenDesktop = true
         }
+    }
+
+    func enableDesktopControl() async throws {
+        let machine = activeMachine?.id
+        let target = desktop.display
+        let connection = client
+        if target == "99" {
+            do {
+                let current = try await connection.get("/api/live-work", as: LiveWorkSnapshot.self, timeout: 6)
+                if current.active && current.browser.humanCheck != true {
+                    guard current.controllable, let id = current.id else {
+                        throw GatewayError(status: 409, message: "Use the owning web dashboard to take over this Live Work session.", body: nil)
+                    }
+                    _ = try await connection.send("POST", "/api/live-work/control",
+                        ["action": "takeover", "jobId": id], as: LiveWorkSnapshot.self, timeout: 12)
+                }
+            } catch let error as GatewayError where [403, 404, 503].contains(error.status) {
+                // Other paired computers may have a :99 desktop and no Live Work bridge.
+            }
+        }
+        guard machine == activeMachine?.id, target == desktop.display else { return }
+        desktop.setControl(true)
+        desktop.focusKeyboard()
     }
 
     func toggleDesktop() {
@@ -448,6 +617,18 @@ final class AppModel {
     func openGitBuilds(project id: String?) {
         guard let target = id ?? agent(focusedAgent)?.project ?? filesProject ?? projects.first(where: { $0.git })?.id ?? projects.first?.id else { return }
         gitBuildsSheet = ProjectSheetItem(id: target)
+    }
+
+    func draftFileContext(for agent: Agent, path: String, selectedText: String? = nil) {
+        let context: String
+        if let selectedText, !selectedText.isEmpty {
+            context = "Selected text from \(path):\n" + selectedText.prefix(8000).split(separator: "\n", omittingEmptySubsequences: false)
+                .map { "    " + String($0) }.joined(separator: "\n")
+        } else {
+            context = "File for context: \(path)"
+        }
+        agentContextDrafts[agent.id] = context
+        showAgent(agent.id)
     }
 
     func openAgent(_ id: String) { showAgent(id) }

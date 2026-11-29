@@ -101,7 +101,16 @@ struct WorkspaceCommands: Commands {
             Button("Git & Builds") { app.openGitBuilds(project: nil) }.keyboardShortcut("g", modifiers: [.command, .shift])
             Divider()
             Button("New Terminal") { app.showTerminal(tmux: nil) }.keyboardShortcut("t", modifiers: .command)
-            Button(app.showFullScreenDesktop ? "Close Remote Desktop" : "Open Remote Desktop") { app.toggleDesktop() }
+            Divider()
+            Button("Split Live Browser") { app.openSplit(.browser) }.keyboardShortcut("b", modifiers: [.control, .command])
+            Button("Split Remote Desktop") { app.openSplit(.desktop) }.keyboardShortcut("v", modifiers: [.control, .command])
+            Button("Split Code Editor") { app.openSplit(.files) }.keyboardShortcut("e", modifiers: [.control, .command])
+            Button("Split Terminal") { app.openSplit(.terminal) }.keyboardShortcut("t", modifiers: [.control, .command])
+            if app.splitTool != nil {
+                Button("Close Split Panel") { app.closeSplit() }.keyboardShortcut("w", modifiers: [.control, .command])
+            }
+            Divider()
+            Button(app.showFullScreenDesktop ? "Close Remote Desktop" : "Full-Screen Remote Desktop") { app.toggleDesktop() }
                 .keyboardShortcut("d", modifiers: [.control, .command])
         }
     }

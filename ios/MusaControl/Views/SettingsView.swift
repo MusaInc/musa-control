@@ -67,8 +67,12 @@ struct SettingsView: View {
                     Text("Match \(Device.osName)").tag("system"); Text("Light").tag("light"); Text("Dark").tag("dark")
                 }
                 Stepper("Terminal text \(Int(terminals.fontSize)) pt", value: Binding(get: { Double(terminals.fontSize) }, set: { terminals.setFontSize(CGFloat($0)) }), in: 9...24)
+                Toggle("Return sends message (Shift+Return for newline)", isOn: Binding(
+                    get: { UserDefaults.standard.bool(forKey: "composer.enterToSend") },
+                    set: { UserDefaults.standard.set($0, forKey: "composer.enterToSend") }
+                ))
                 Button("Clear image cache") { ImageCache.shared.clear() }
-            } header: { Text("Appearance") }
+            } header: { Text("Appearance & Keyboard") }
 
             NotificationSettingsSections()
 
