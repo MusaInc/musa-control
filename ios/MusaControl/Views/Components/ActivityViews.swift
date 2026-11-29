@@ -1547,7 +1547,7 @@ struct FullScreenInspector: View {
             } else if annotating, let img = currentUIImage {
                 ZStack {
                     Image(uiImage: img).resizable().scaledToFit()
-                        .overlay { CanvasRepresentable(canvas: $canvas) }
+                        .overlay { CanvasRepresentable(canvas: canvas) }
                 }
                 .padding(12)
             } else {

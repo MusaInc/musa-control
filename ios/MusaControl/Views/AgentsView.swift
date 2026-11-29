@@ -481,6 +481,51 @@ struct AgentTimeline: View {
             .map { $0 }
     }
 
+    private func runningCommandId(in items: [TimelineEvent]) -> String? {
+        guard agent.isLive && agent.status == "working", let last = items.last else { return nil }
+        if (last.kind == "agent.command" || last.kind == "agent.test" || last.kind == "agent.git"),
+           last.detail?["exitCode"]?.number == nil && (last.detail?["output"]?.string ?? "").isEmpty {
+            return last.stableId
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func streamingTail(liveStream: String, liveThinking: String, liveCmdOut: String) -> some View {
+        if !liveCmdOut.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Streaming output", systemImage: "terminal")
+                    .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.accent)
+                LogBox(text: liveCmdOut, maxHeight: 200)
+            }
+            .padding(.vertical, 4)
+            .id("stream-cmd")
+        }
+        if !liveThinking.isEmpty && liveStream.isEmpty {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Thinking…")
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.textDim)
+            }
+            .padding(.vertical, 4)
+            .id("stream-think")
+        }
+        if !liveStream.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: agent.icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(agent.tint)
+                    Text(agent.agentName).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.textDim)
+                    ProgressView().controlSize(.mini)
+                }
+                MessageText(text: liveStream)
+            }
+            .padding(.vertical, 8)
+            .id("stream-text")
+        } else if agent.status == "working" {
+            LiveProgressRow(agent: agent).id("working-indicator")
+        }
+    }
+
     var body: some View {
         let items = merged
         let feed = Feed.build(items)
@@ -489,15 +534,7 @@ struct AgentTimeline: View {
         let liveStream = app.streamingText[agent.id] ?? ""
         let liveThinking = app.streamingThinking[agent.id] ?? ""
         let liveCmdOut = app.streamingCommandOutput[agent.id] ?? ""
-        let runningCommandId: String? = {
-            guard agent.isLive && agent.status == "working" else { return nil }
-            guard let last = items.last else { return nil }
-            if (last.kind == "agent.command" || last.kind == "agent.test" || last.kind == "agent.git"),
-               last.detail?["exitCode"]?.number == nil && (last.detail?["output"]?.string ?? "").isEmpty {
-                return last.stableId
-            }
-            return nil
-        }()
+        let runCmdId = runningCommandId(in: items)
 
         ScrollViewReader { proxy in
             ScrollView {
@@ -508,43 +545,12 @@ struct AgentTimeline: View {
                             agent: agent,
                             latestMessageId: latestMessage,
                             latestDesktopId: latestDesktop,
-                            runningCommandId: runningCommandId,
+                            runningCommandId: runCmdId,
                             inspect: { inspection = $0 }
                         )
                         .id(entry.id)
                     }
-                    if !liveCmdOut.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Label("Streaming output", systemImage: "terminal")
-                                .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.accent)
-                            LogBox(text: liveCmdOut, maxHeight: 200)
-                        }
-                        .padding(.vertical, 4)
-                        .id("stream-cmd")
-                    }
-                    if !liveThinking.isEmpty && liveStream.isEmpty {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Thinking…")
-                                .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.textDim)
-                        }
-                        .padding(.vertical, 4)
-                        .id("stream-think")
-                    }
-                    if !liveStream.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                Image(systemName: agent.icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(agent.tint)
-                                Text(agent.agentName).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.textDim)
-                                ProgressView().controlSize(.mini)
-                            }
-                            MessageText(text: liveStream)
-                        }
-                        .padding(.vertical, 8)
-                        .id("stream-text")
-                    } else if agent.status == "working" {
-                        LiveProgressRow(agent: agent).id("working-indicator")
-                    }
+                    streamingTail(liveStream: liveStream, liveThinking: liveThinking, liveCmdOut: liveCmdOut)
                     Color.clear.frame(height: 12).id("bottom")
                 }
                 .padding(.horizontal, 20).padding(.vertical, 14)
