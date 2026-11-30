@@ -358,14 +358,11 @@ struct AgentDetail: View {
                         .buttonStyle(.plain)
                     }
                     if !Device.isPhone {
-                        IconButton(systemName: "safari", help: "Split Live Browser (⌃⌘B)", tint: app.splitTool == .browser ? Theme.accent : Theme.textDim) {
-                            app.openSplit(.browser)
+                        IconButton(systemName: "doc.text", help: "Open Code") {
+                            app.desktopTabs.activeTab?.openApp(.code, userInitiated: true)
                         }
-                        IconButton(systemName: "display", help: "Split Remote Desktop (⌃⌘V)", tint: app.splitTool == .desktop ? Theme.accent : Theme.textDim) {
-                            app.openSplit(.desktop)
-                        }
-                        IconButton(systemName: "doc.text", help: "Split Code Editor (⌃⌘E)", tint: app.splitTool == .files ? Theme.accent : Theme.textDim) {
-                            app.openSplit(.files)
+                        IconButton(systemName: "terminal", help: "Open Terminal") {
+                            app.desktopTabs.activeTab?.openApp(.terminal, userInitiated: true)
                         }
                     } else {
                         IconButton(systemName: "display", help: "Remote Desktop") {

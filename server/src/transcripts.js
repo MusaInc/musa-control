@@ -85,19 +85,24 @@ export function parseClaudeLine(line, state = {}) {
         } else if (["Edit", "MultiEdit", "Write", "NotebookEdit"].includes(name) && (inp.file_path || inp.notebook_path)) {
           const p = inp.file_path || inp.notebook_path;
           const edits = name === "Edit" ? [{ old: inp.old_string, new: inp.new_string }] : name === "MultiEdit" ? (inp.edits || []).map((x) => ({ old: x.old_string, new: x.new_string })) : null;
+          const writtenContent = name === "Write" && typeof inp.content === "string" ? String(inp.content).slice(0, 24000) : null;
           out.push({ kind: "agent.edit", key, ts, title: `${name === "Write" ? "Wrote" : "Edited"} ${p.split("/").pop()}`,
-            detail: { path: p, tool: name, edits: edits?.slice(0, 20).map((x) => ({ old: String(x.old ?? "").slice(0, 6000), new: String(x.new ?? "").slice(0, 6000) })), bytes: name === "Write" ? String(inp.content || "").length : null },
+            detail: { path: p, tool: name, change: name === "Write" ? "write" : "update", edits: edits?.slice(0, 20).map((x) => ({ old: String(x.old ?? "").slice(0, 6000), new: String(x.new ?? "").slice(0, 6000) })), ...(writtenContent != null ? { writtenContent } : {}), bytes: name === "Write" ? String(inp.content || "").length : null },
             follow: { view: "diff", path: p } });
         } else if (name === "Read" && inp.file_path) {
           if (IMAGE.test(inp.file_path)) out.push({ kind: "agent.image", key, ts, title: `Viewed ${inp.file_path.split("/").pop()}`, detail: { path: inp.file_path, via: "read" }, follow: { view: "screenshot", path: inp.file_path } });
-          else out.push({ kind: "agent.read", key, ts, persist: false, title: `Reading ${inp.file_path.split("/").pop()}`, detail: { path: inp.file_path }, follow: { view: "file", path: inp.file_path } });
+          else out.push({ kind: "agent.read", key, ts, persist: false, title: `Reading ${inp.file_path.split("/").pop()}`, detail: { path: inp.file_path, startLine: inp.offset || null, limit: inp.limit || null }, follow: { view: "file", path: inp.file_path } });
         } else if (name === "TodoWrite") {
           out.push({ kind: "agent.plan", key, ts, title: "Updated plan", detail: { items: (inp.todos || []).map((t) => ({ text: t.content, status: t.status })) } });
         } else {
           const browser = BROWSER_TOOL.test(name);
+          const isSearch = ["Grep", "Glob", "LS"].includes(name);
+          const query = isSearch ? String(inp.pattern || inp.query || inp.glob || "").slice(0, 200) : null;
+          const searchPath = isSearch ? (inp.path || inp.file_path || null) : null;
           out.push({ kind: "agent.tool", key, ts, persist: !["Grep", "Glob", "LS", "ToolSearch"].includes(name),
             title: `${name}${inp.description ? ": " + short(inp.description, 100) : inp.pattern ? " " + short(inp.pattern, 80) : inp.url ? " " + short(inp.url, 100) : ""}`,
-            detail: { tool: name, input: short(JSON.stringify(inp), 600) }, follow: browser ? { view: "vnc" } : { view: "activity" } });
+            detail: { tool: name, ...(query ? { query } : {}), ...(searchPath ? { path: searchPath } : {}), input: short(JSON.stringify(inp), 600) },
+            follow: browser ? { view: "vnc" } : isSearch ? { view: "search", query: query || "", ...(searchPath ? { path: searchPath } : {}) } : { view: "activity" } });
         }
       }
     }
@@ -243,10 +248,14 @@ export function parseGeminiLine(line, state = {}) {
     } else if (tc.name === "read_file" && (args.file_path || args.absolute_path)) {
       const p = String(args.file_path || args.absolute_path);
       if (IMAGE.test(p)) out.push({ kind: "agent.image", key: k, ts, title: `Viewed ${p.split("/").pop()}`, detail: { path: p, via: "view" }, follow: { view: "screenshot", path: p } });
-      else out.push({ kind: "agent.read", key: k, ts, persist: false, title: `Reading ${p.split("/").pop()}`, detail: { path: p }, follow: { view: "file", path: p } });
+      else out.push({ kind: "agent.read", key: k, ts, persist: false, title: `Reading ${p.split("/").pop()}`, detail: { path: p, startLine: args.offset || args.start_line || null, limit: args.limit || null }, follow: { view: "file", path: p } });
     } else {
+      const isSearch = /^(glob|search_file_content|grep_search|list_directory|find_by_name)$/.test(tc.name);
+      const query = isSearch ? String(args.pattern || args.query || "").slice(0, 200) : null;
+      const searchPath = isSearch ? (args.path || args.dir_path || args.search_path || null) : null;
       out.push({ kind: "agent.tool", key: k, ts, persist: !/^(read_file|list_directory|glob|search_file_content|grep_search|read_many_files)$/.test(tc.name), title: `${tc.displayName || tc.name}${args.file_path ? ` ${String(args.file_path).split("/").pop()}` : args.pattern ? ` ${short(args.pattern, 60)}` : ""}`,
-        detail: { tool: tc.name, input: short(JSON.stringify(args), 600), failed }, follow: BROWSER_TOOL.test(tc.name) ? { view: "vnc" } : { view: "activity" } });
+        detail: { tool: tc.name, ...(query ? { query } : {}), ...(searchPath ? { path: searchPath } : {}), input: short(JSON.stringify(args), 600), failed },
+        follow: BROWSER_TOOL.test(tc.name) ? { view: "vnc" } : isSearch ? { view: "search", query: query || "", ...(searchPath ? { path: searchPath } : {}) } : { view: "activity" } });
     }
   }
   const t = geminiText(e.content);

@@ -324,4 +324,82 @@ final class MachineTests: XCTestCase {
         XCTAssertEqual(Account.sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     }
 
+    // MARK: - Live Activity Engine, Edit Reconstructor & Multi-Agent Desktop
+
+    func testEditReconstructorBuildsGenuineBeforeAndAfter() {
+        let current = "line1\nlet value = 42\nline3"
+        let rebuilt = EditReconstructor.reconstruct(
+            currentFileText: current,
+            edits: [EditPair(old: "let value = 1", new: "let value = 42")]
+        )
+        XCTAssertEqual(rebuilt.beforeLines, ["line1", "let value = 1", "line3"])
+        XCTAssertEqual(rebuilt.afterLines, ["line1", "let value = 42", "line3"])
+        XCTAssertEqual(rebuilt.firstChangedLine, 2)
+        XCTAssertEqual(rebuilt.changedLines, [2])
+        XCTAssertTrue(rebuilt.isReconstructed)
+        XCTAssertFalse(rebuilt.steps.isEmpty)
+    }
+
+    func testLiveActivityInterpreterCoversAllSurfaces() {
+        let readEv = TimelineEvent(id: 1, ts: 1000, kind: "agent.read", project: "demo", session: "claude:1", title: "Reading App.swift", detail: ["path": .string("/repo/App.swift"), "startLine": .number(12)], notify: 0)
+        let readAct = LiveActivityInterpreter.interpret(readEv)
+        XCTAssertEqual(readAct?.surface, .codeEditor)
+        XCTAssertEqual(readAct?.origin, .liveStream)
+
+        let editEv = TimelineEvent(id: 2, ts: 2000, kind: "agent.edit", project: "demo", session: "codex:2", title: "Edited App.swift", detail: ["path": .string("/repo/App.swift"), "diff": .string("@@ -1 +1 @@\n-a\n+b")], notify: 0)
+        let editAct = LiveActivityInterpreter.interpret(editEv)
+        XCTAssertEqual(editAct?.surface, .codeEditor)
+        XCTAssertEqual(editAct?.origin, .reconstructed)
+
+        let searchEv = TimelineEvent(id: 3, ts: 3000, kind: "agent.tool", project: "demo", session: "claude:1", title: "Grep foo", detail: ["tool": .string("Grep"), "query": .string("foo"), "follow": .object(["view": .string("search")])], notify: 0)
+        XCTAssertEqual(LiveActivityInterpreter.interpret(searchEv)?.surface, .codeSearch)
+
+        let cmdEv = TimelineEvent(id: 4, ts: 4000, kind: "agent.command", project: "demo", session: "codex:2", title: "$ npm test", detail: ["command": .string("npm test")], notify: 0)
+        XCTAssertEqual(LiveActivityInterpreter.interpret(cmdEv)?.surface, .terminal)
+
+        let imgEv = TimelineEvent(id: 5, ts: 5000, kind: "agent.image", project: "demo", session: "gemini:3", title: "render.png", detail: ["path": .string("/tmp/render.png")], notify: 0)
+        XCTAssertEqual(LiveActivityInterpreter.interpret(imgEv)?.surface, .imageViewer)
+    }
+
+    @MainActor
+    func testDesktopTabsAreIndependentAndRespectControlModes() {
+        let store = DesktopTabStore()
+        let tabA = AgentDesktopTab(sessionId: "claude:a", projectId: "projA", agentType: "claude")
+        let tabB = AgentDesktopTab(sessionId: "codex:b", projectId: "projB", agentType: "codex")
+        store.tabs = [tabA, tabB]
+        store.activeTabId = tabA.id
+
+        // Events route strictly to their owning tab
+        let evA = TimelineEvent(id: 10, ts: 1000, kind: "agent.command", project: "projA", session: "claude:a", title: "$ npm test", detail: ["command": .string("npm test")], notify: 0)
+        let evB = TimelineEvent(id: 11, ts: 1001, kind: "agent.image", project: "projB", session: "codex:b", title: "shot.png", detail: ["path": .string("/tmp/shot.png")], notify: 0)
+        store.ingestEvent(evA, projects: [], agents: [])
+        store.ingestEvent(evB, projects: [], agents: [])
+
+        XCTAssertEqual(tabA.engine.history.count, 1)
+        XCTAssertEqual(tabA.engine.activeSurface, .terminal)
+        XCTAssertEqual(tabB.engine.history.count, 1)
+        XCTAssertEqual(tabB.engine.activeSurface, .imageViewer)
+
+        // Manual interaction pauses visual following without touching the other tab
+        tabA.openApp(.github, userInitiated: true)
+        XCTAssertEqual(tabA.controlMode, .manual)
+        XCTAssertTrue(tabA.engine.isPaused)
+        XCTAssertEqual(tabB.controlMode, .agent)
+
+        // Returning to Agent Control catches up immediately
+        tabA.returnToAgentControl()
+        XCTAssertEqual(tabA.controlMode, .agent)
+        XCTAssertFalse(tabA.engine.isPaused)
+
+        // Reordering and renaming tabs
+        store.renameTab(tabA.id, to: "Auth Refactor")
+        XCTAssertEqual(tabA.customTitle, "Auth Refactor")
+        store.moveTab(from: 0, to: 2)
+        XCTAssertEqual(store.tabs.map(\.id), ["codex:b", "claude:a"])
+
+        // Closing active tab selects neighbor
+        store.removeTab(tabA.id)
+        XCTAssertEqual(store.activeTab?.id, "codex:b")
+    }
+
 }

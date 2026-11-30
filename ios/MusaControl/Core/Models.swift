@@ -30,6 +30,7 @@ enum JSONValue: Codable, Hashable {
         switch self { case .string(let s): return s; case .number(let n): return n == n.rounded() ? String(Int(n)) : String(n); case .bool(let b): return b ? "true" : "false"; default: return nil }
     }
     var number: Double? { if case .number(let n) = self { return n }; if case .string(let s) = self { return Double(s) }; return nil }
+    var int: Int? { number.map { Int($0) } }
     var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
     var array: [JSONValue] { if case .array(let a) = self { return a }; return [] }
     var isNull: Bool { if case .null = self { return true }; return false }

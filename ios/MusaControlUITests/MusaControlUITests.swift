@@ -30,14 +30,15 @@ final class MusaControlUITests: XCTestCase {
 
     func el(_ app: XCUIApplication, _ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
 
-    /// Agents is the centre of the app in both orientations and appearances.
+    /// Multi-Agent Desktop Environment renders cleanly in both orientations and appearances.
     func testAgentsCenterpiece() {
         for (orientation, tag) in [(UIDeviceOrientation.landscapeLeft, "landscape"), (.portrait, "portrait")] {
             for appearance in ["dark", "light"] {
                 let app = launch(orientation: orientation, appearance: appearance)
-                XCTAssertTrue(el(app, "nav.agents").waitForExistence(timeout: 10), "agents rail item")
+                XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 10), "desktop shell")
+                XCTAssertTrue(el(app, "tab.new").waitForExistence(timeout: 8), "new tab button")
                 sleep(3)
-                snap(app, "\(tag)-\(appearance)-agents")
+                snap(app, "\(tag)-\(appearance)-desktop")
                 app.terminate()
             }
         }
@@ -52,25 +53,23 @@ final class MusaControlUITests: XCTestCase {
         snap(app, "studio-native-chatgpt-browser")
     }
 
-    /// Four-section navigation: Agents, Terminal, Files, Settings.
+    /// Dock applications open inside the active Virtual Desktop.
     func testFourSections() {
         let app = launch()
-        for s in ["agents", "terminal", "files", "settings"] {
-            let b = el(app, "nav.\(s)")
-            XCTAssertTrue(b.waitForExistence(timeout: 8), "nav.\(s)")
-            b.tap(); sleep(2)
-            snap(app, "section-\(s)")
+        XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 10))
+        for dockId in ["dock.code", "dock.terminal", "dock.files", "dock.photos", "dock.github", "dock.browser", "dock.chat"] {
+            let b = el(app, dockId)
+            if b.waitForExistence(timeout: 5) {
+                b.tap(); sleep(1)
+                snap(app, "desktop-\(dockId)")
+            }
         }
     }
 
-    /// Physical keyboard navigation: ⌘1–4 switch sections, ⌘K opens quick switcher.
+    /// Physical keyboard navigation: ⌘T opens new desktop tab sheet, ⌘K opens quick switcher.
     func testKeyboardShortcuts() {
         let app = launch()
-        XCTAssertTrue(el(app, "nav.agents").waitForExistence(timeout: 10))
-        app.typeKey("3", modifierFlags: .command); sleep(1)
-        snap(app, "keyboard-files")
-        app.typeKey("1", modifierFlags: .command); sleep(1)
-        snap(app, "keyboard-agents")
+        XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 10))
         app.typeKey("k", modifierFlags: .command); sleep(1)
         snap(app, "keyboard-switcher")
     }

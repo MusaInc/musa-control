@@ -22,7 +22,25 @@ import { unifiedDiff } from "./diff.js";
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i;
 const IMAGE_PATH_RE = /(?:\/(?:home|tmp|srv|var|Users)\/[^\s"'`<>|]+?\.(?:png|jpe?g|webp|gif))/gi;
 const GIT_CMD_RE = /^\s*(?:git\s+(?:status|diff|add|commit|push|pull|fetch|checkout|switch|branch|merge|rebase|stash|tag|reset|log|cherry-pick)\b[^\n]*)/i;
-const TEST_CMD_RE = /\b(?:pytest|jest|vitest|mocha|cargo\s+test|go\s+test|npm\s+test|node\s+--test|xcodebuild\s+test|godot[^\n]*--test)\b/i;
+const TEST_CMD_RE = /\b(?:pytest|jest|vitest|mocha|cargo\s+test|go\s+test|npm\s+(?:run\s+)?test|pnpm\s+test|yarn\s+test|node\s+--test|swift\s+test|xcodebuild\s+test|godot[^\n]*--test)\b/i;
+const PREVIEW_CMD_RE = /\b(?:http\.server|npm\s+run\s+(?:dev|start|preview|serve)|vite(?:\s|$)|next\s+dev|serve\s+-|python3?\s+-m\s+http|live-server)\b/i;
+const GUI_CMD_RE = /\b(?:blender|chromium|google-chrome|firefox|godot|gimp|inkscape|xdotool|xvfb-run|playwright)\b|DISPLAY=:\d+/i;
+const BROWSER_TOOL_RE = /chrome|playwright|browser|computer|screenshot|puppeteer|cdp|blender|desktop/i;
+const SEARCH_TOOL_RE = /^(?:Grep|Glob|LS|Find|Search|grep_search|find_by_name|search_file_content|list_directory|ripgrep)$/i;
+
+function guiAppOf(cmd) {
+  const m = String(cmd || "").match(/\b(blender|chromium|google-chrome|firefox|godot|gimp|inkscape|playwright)\b/i);
+  if (m) return m[1].toLowerCase().replace("google-chrome", "Chrome");
+  return /DISPLAY=:\d+|xvfb-run|xdotool/i.test(cmd || "") ? "Desktop" : null;
+}
+
+function followForCommand(cmd) {
+  const s = String(cmd || "");
+  if (TEST_CMD_RE.test(s)) return { view: "tests" };
+  if (GUI_CMD_RE.test(s)) return { view: "vnc", app: guiAppOf(s) || "Desktop" };
+  if (PREVIEW_CMD_RE.test(s)) return { view: "preview" };
+  return { view: "terminal" };
+}
 
 export const PROVIDER_MODELS = {
   claude: {
@@ -393,34 +411,79 @@ export class ClaudeStructuredRunner {
     if (name === "Bash") {
       const cmd = String(inp.command || "");
       const isGit = GIT_CMD_RE.test(cmd);
+      const guiApp = GUI_CMD_RE.test(cmd) ? guiAppOf(cmd) : null;
       this.onEvent({
         kind: isGit ? "agent.git" : "agent.command",
         key: `tu:${b.id}`,
         title: inp.description || cmd.slice(0, 160),
-        detail: { command: cmd, description: inp.description || "", toolUseId: b.id, isGit },
-        follow: { view: "terminal" },
+        detail: { command: cmd, description: inp.description || "", toolUseId: b.id, isGit, ...(guiApp ? { guiApp } : {}) },
+        follow: followForCommand(cmd),
       });
     } else if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(name)) {
       const filePath = inp.file_path || inp.notebook_path || "";
       let diff = null;
+      let edits = null;
       if (name === "Edit" && typeof inp.old_string === "string" && typeof inp.new_string === "string") {
         diff = unifiedDiff(inp.old_string, inp.new_string, { path: path.basename(filePath || "file") });
+        edits = [{ old: clip(inp.old_string, 8000), new: clip(inp.new_string, 8000) }];
+      } else if (name === "MultiEdit" && Array.isArray(inp.edits)) {
+        edits = inp.edits.slice(0, 20).map((x) => ({ old: clip(x.old_string ?? "", 8000), new: clip(x.new_string ?? "", 8000) }));
+        if (edits.length === 1) diff = unifiedDiff(edits[0].old, edits[0].new, { path: path.basename(filePath || "file") });
       }
+      const writtenContent = name === "Write" && typeof inp.content === "string" ? clip(inp.content, 24000) : null;
       this.onEvent({
         kind: "agent.edit",
         key: `tu:${b.id}`,
         title: `${name === "Write" ? "Wrote" : "Edited"} ${path.basename(filePath || "file")}`,
-        detail: { tool: name, path: filePath, diff, toolUseId: b.id },
-        follow: filePath ? { view: "editor", path: filePath } : null,
+        detail: {
+          tool: name,
+          path: filePath,
+          change: name === "Write" ? "write" : "update",
+          diff,
+          ...(edits ? { edits } : {}),
+          ...(writtenContent != null ? { writtenContent } : {}),
+          toolUseId: b.id,
+        },
+        follow: filePath ? { view: "diff", path: filePath } : null,
       });
-    } else if (name === "Read" && inp.file_path && IMAGE_EXT.test(inp.file_path)) {
-      this.onEvent({ kind: "agent.image", key: `tu:${b.id}`, title: path.basename(inp.file_path), detail: { path: inp.file_path, source: "agent" } });
+    } else if (name === "Read" && inp.file_path) {
+      if (IMAGE_EXT.test(inp.file_path)) {
+        this.onEvent({
+          kind: "agent.image",
+          key: `tu:${b.id}`,
+          title: path.basename(inp.file_path),
+          detail: { path: inp.file_path, source: "agent", via: "read" },
+          follow: { view: "screenshot", path: inp.file_path },
+        });
+      } else {
+        this.onEvent({
+          kind: "agent.read",
+          key: `tu:${b.id}`,
+          title: `Reading ${path.basename(inp.file_path)}`,
+          detail: { path: inp.file_path, startLine: inp.offset || null, limit: inp.limit || null, toolUseId: b.id },
+          follow: { view: "file", path: inp.file_path },
+          persist: false,
+        });
+      }
+    } else if (SEARCH_TOOL_RE.test(name)) {
+      const query = String(inp.pattern || inp.query || inp.glob || "").slice(0, 200);
+      const searchPath = inp.path || inp.file_path || null;
+      this.onEvent({
+        kind: "agent.tool",
+        key: `tu:${b.id}`,
+        title: `${name}${query ? ` ${query}` : searchPath ? ` ${path.basename(searchPath)}` : ""}`,
+        detail: { tool: name, query, path: searchPath, input: clip(JSON.stringify(inp), 2000), toolUseId: b.id },
+        follow: { view: "search", query, ...(searchPath ? { path: searchPath } : {}) },
+        persist: false,
+      });
     } else {
+      const browser = BROWSER_TOOL_RE.test(name);
       this.onEvent({
         kind: "agent.tool",
         key: `tu:${b.id}`,
         title: `${name}${inp.file_path ? ` ${path.basename(inp.file_path)}` : inp.pattern ? ` ${inp.pattern}` : ""}`,
         detail: { tool: name, path: inp.file_path || inp.path || null, input: clip(JSON.stringify(inp), 2000), toolUseId: b.id },
+        follow: browser ? { view: "vnc" } : { view: "activity" },
       });
     }
   }
@@ -433,7 +496,13 @@ export class ClaudeStructuredRunner {
         ? b.content.filter((c) => c.type === "text").map((c) => c.text).join("\n")
         : "";
     for (const imgPath of extractImagePaths(outText)) {
-      this.onEvent({ kind: "agent.image", key: `img:${b.tool_use_id}:${imgPath}`, title: path.basename(imgPath), detail: { path: imgPath, source: "agent" } });
+      this.onEvent({
+        kind: "agent.image",
+        key: `img:${b.tool_use_id}:${imgPath}`,
+        title: path.basename(imgPath),
+        detail: { path: imgPath, source: "agent", via: "command" },
+        follow: { view: "screenshot", path: imgPath },
+      });
     }
     if (call?.name === "Bash") {
       const cmd = String(call.input?.command || "");
@@ -444,6 +513,7 @@ export class ClaudeStructuredRunner {
         key: `tr:${b.tool_use_id}`,
         title: call.input?.description || cmd.slice(0, 160),
         detail: { command: cmd, output: clip(outText, 12000), ok: !b.is_error, toolUseId: b.tool_use_id },
+        follow: isTest ? { view: "tests" } : { view: "terminal" },
       });
     }
   }
@@ -672,7 +742,14 @@ export class CodexStructuredRunner {
       if (it.type === "commandExecution") {
         const cmd = Array.isArray(it.command) ? it.command.join(" ") : String(it.command || "");
         const isGit = GIT_CMD_RE.test(cmd);
-        this.onEvent({ kind: isGit ? "agent.git" : "agent.command", key: `cs:${it.id}`, title: cmd.slice(0, 160), detail: { command: cmd, cwd: it.cwd, itemId: it.id, isGit }, follow: { view: "terminal" } });
+        const guiApp = GUI_CMD_RE.test(cmd) ? guiAppOf(cmd) : null;
+        this.onEvent({
+          kind: isGit ? "agent.git" : "agent.command",
+          key: `cs:${it.id}`,
+          title: cmd.slice(0, 160),
+          detail: { command: cmd, cwd: it.cwd, itemId: it.id, isGit, ...(guiApp ? { guiApp } : {}) },
+          follow: followForCommand(cmd),
+        });
       }
     } else if (m === "item/completed" && p.item) {
       this._handleItemCompleted(p.item);
@@ -707,30 +784,52 @@ export class CodexStructuredRunner {
       const ok = (it.exitCode ?? it.exit_code ?? 0) === 0;
       const isTest = TEST_CMD_RE.test(cmd);
       for (const imgPath of extractImagePaths(out)) {
-        this.onEvent({ kind: "agent.image", key: `img:${it.id}:${imgPath}`, title: path.basename(imgPath), detail: { path: imgPath, source: "agent" } });
+        this.onEvent({
+          kind: "agent.image",
+          key: `img:${it.id}:${imgPath}`,
+          title: path.basename(imgPath),
+          detail: { path: imgPath, source: "agent", via: "command" },
+          follow: { view: "screenshot", path: imgPath },
+        });
       }
       this.onEvent({
         kind: !ok ? "agent.command_failed" : isTest ? "agent.test" : "agent.command_done",
         key: `cdone:${it.id || ++this.seq}`,
         title: cmd.slice(0, 160),
         detail: { command: cmd, output: clip(out, 12000), exitCode: it.exitCode ?? it.exit_code, ok, itemId: it.id },
+        follow: isTest ? { view: "tests" } : { view: "terminal" },
       });
     } else if (it.type === "fileChange" && it.changes) {
       const entries = Array.isArray(it.changes) ? it.changes.map((c) => [c.path, c]) : Object.entries(it.changes);
       for (const [filePath, info] of entries) {
         const diff = info?.diff || info?.unified_diff || null;
+        const change = info?.kind || info?.type || "update";
         this.onEvent({
           kind: "agent.edit",
           key: `fc:${it.id}:${filePath}`,
-          title: `${info?.kind || info?.type || "Edited"} ${path.basename(filePath)}`,
-          detail: { path: filePath, diff, changeType: info?.kind || info?.type || "update" },
-          follow: { view: "editor", path: filePath },
+          title: `${change} ${path.basename(filePath)}`,
+          detail: { path: filePath, diff, change, changeType: change },
+          follow: { view: "diff", path: filePath },
         });
       }
     } else if ((it.type === "imageView" || it.type === "imageGeneration") && it.path) {
-      this.onEvent({ kind: "agent.image", key: `img:${it.id}`, title: path.basename(it.path), detail: { path: it.path, source: "agent" } });
+      this.onEvent({
+        kind: "agent.image",
+        key: `img:${it.id}`,
+        title: path.basename(it.path),
+        detail: { path: it.path, source: "agent", via: it.type === "imageGeneration" ? "generated" : "view" },
+        follow: { view: "screenshot", path: it.path },
+      });
     } else if (it.type === "mcpToolCall" || it.type === "dynamicToolCall" || it.type === "webSearch") {
-      this.onEvent({ kind: "agent.tool", key: `tool:${it.id || ++this.seq}`, title: it.tool || it.name || it.query || it.type, detail: { tool: it.tool || it.type, result: clip(JSON.stringify(it.result || ""), 2000) } });
+      const toolName = it.tool || it.name || it.type;
+      const isSearch = it.type === "webSearch";
+      this.onEvent({
+        kind: "agent.tool",
+        key: `tool:${it.id || ++this.seq}`,
+        title: it.tool || it.name || it.query || it.type,
+        detail: { tool: toolName, query: it.query || null, result: clip(JSON.stringify(it.result || ""), 2000) },
+        follow: isSearch ? { view: "search", query: it.query || "" } : BROWSER_TOOL_RE.test(toolName) ? { view: "vnc" } : { view: "activity" },
+      });
     }
   }
 
@@ -1007,21 +1106,56 @@ export class AgyStructuredRunner {
       } else if (kind === "tool_call" || kind === "tool_call_update") {
         const title = u.title || u.toolCallId || "Tool";
         const isDone = u.status === "completed" || u.status === "failed";
+        const firstLoc = Array.isArray(u.locations) ? u.locations[0] : null;
+        const locPath = firstLoc?.path || null;
+        const locLine = firstLoc?.line || null;
+        if (!isDone && kind === "tool_call") {
+          const acpKind = String(u.kind || "").toLowerCase();
+          if (acpKind === "read" && locPath) {
+            if (IMAGE_EXT.test(locPath)) {
+              this.onEvent({ kind: "agent.image", key: `tc-start:${u.toolCallId}`, title: path.basename(locPath), detail: { path: locPath, source: "agent", via: "read" }, follow: { view: "screenshot", path: locPath }, persist: false });
+            } else {
+              this.onEvent({ kind: "agent.read", key: `tc-start:${u.toolCallId}`, title: `Reading ${path.basename(locPath)}`, detail: { path: locPath, startLine: locLine }, follow: { view: "file", path: locPath }, persist: false });
+            }
+          } else if (acpKind === "execute") {
+            this.onEvent({ kind: "agent.command", key: `tc-start:${u.toolCallId}`, title, detail: { command: title }, follow: followForCommand(title), persist: false });
+          } else if (acpKind === "search") {
+            this.onEvent({ kind: "agent.tool", key: `tc-start:${u.toolCallId}`, title, detail: { tool: "search", query: title, path: locPath }, follow: { view: "search", query: title, ...(locPath ? { path: locPath } : {}) }, persist: false });
+          }
+        }
         if (isDone) {
           const text = Array.isArray(u.content) ? u.content.map((c) => c.content?.text || c.text || "").join("\n") : "";
           for (const imgPath of extractImagePaths(text)) {
-            this.onEvent({ kind: "agent.image", key: `img:${u.toolCallId}:${imgPath}`, title: path.basename(imgPath), detail: { path: imgPath, source: "agent" } });
+            this.onEvent({
+              kind: "agent.image",
+              key: `img:${u.toolCallId}:${imgPath}`,
+              title: path.basename(imgPath),
+              detail: { path: imgPath, source: "agent", via: "command" },
+              follow: { view: "screenshot", path: imgPath },
+            });
           }
           const diffBlock = Array.isArray(u.content) ? u.content.find((c) => c.type === "diff") : null;
           if (diffBlock?.path) {
-            const diff = unifiedDiff(diffBlock.oldText || "", diffBlock.newText || "", { path: path.basename(diffBlock.path) });
-            this.onEvent({ kind: "agent.edit", key: `tc:${u.toolCallId}`, title: `Edited ${path.basename(diffBlock.path)}`, detail: { path: diffBlock.path, diff }, follow: { view: "editor", path: diffBlock.path } });
-          } else {
+            const oldT = diffBlock.oldText || "";
+            const newT = diffBlock.newText || "";
+            const diff = unifiedDiff(oldT, newT, { path: path.basename(diffBlock.path) });
+            const edits = [{ old: clip(oldT, 8000), new: clip(newT, 8000) }];
             this.onEvent({
-              kind: u.status === "failed" ? "agent.command_failed" : "agent.tool",
+              kind: "agent.edit",
+              key: `tc:${u.toolCallId}`,
+              title: `Edited ${path.basename(diffBlock.path)}`,
+              detail: { path: diffBlock.path, diff, edits, change: oldT ? "update" : "write" },
+              follow: { view: "diff", path: diffBlock.path },
+            });
+          } else {
+            const acpKind = String(u.kind || "").toLowerCase();
+            const isExec = acpKind === "execute";
+            this.onEvent({
+              kind: u.status === "failed" ? "agent.command_failed" : isExec ? "agent.command_done" : "agent.tool",
               key: `tc:${u.toolCallId}:${u.status}`,
               title,
-              detail: { tool: title, output: clip(text, 8000), ok: u.status !== "failed" },
+              detail: { tool: title, command: isExec ? title : null, output: clip(text, 8000), ok: u.status !== "failed", path: locPath },
+              follow: isExec ? followForCommand(title) : BROWSER_TOOL_RE.test(title) ? { view: "vnc" } : { view: "activity" },
             });
           }
         }

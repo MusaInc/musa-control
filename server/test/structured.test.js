@@ -221,8 +221,15 @@ test("structured Codex app-server and Antigravity ACP runners handle approvals a
       return t.some((e) => e.kind === "agent.done") ? t : null;
     });
     assert.ok(cxTl.some((e) => e.kind === "agent.message" && e.detail.text === "Hello from Codex"));
-    assert.ok(cxTl.some((e) => e.kind === "agent.edit" && e.detail.diff?.includes("+b")));
-    await api("POST", `/api/agents/${encodeURIComponent(cxKey)}/end`, { confirm: true });
+    assert.ok(cxTl.some((e) => e.kind === "agent.edit" && e.detail.diff?.includes("+b") && e.detail.follow?.view === "diff"));
+    const cxEnd = await api("POST", `/api/agents/${encodeURIComponent(cxKey)}/end`, { confirm: true });
+    assert.equal(cxEnd.status, 200);
+    assert.equal(cxEnd.body.terminated, true);
+    assert.equal(cxEnd.body.verified, true);
+    // Ending an already-stopped session cleanly confirms no process remains
+    const cxEndAgain = await api("POST", `/api/agents/${encodeURIComponent(cxKey)}/end`, { confirm: true });
+    assert.equal(cxEndAgain.status, 200);
+    assert.equal(cxEndAgain.body.alreadyStopped, true);
 
     // Antigravity ACP
     const ag = await api("POST", "/api/agents", { agent: "gemini", project: "demo", prompt: "Build scene", runtime: "structured", model: "gemini-4-neon-high" });
@@ -238,7 +245,10 @@ test("structured Codex app-server and Antigravity ACP runners handle approvals a
       return t.some((e) => e.kind === "agent.done") ? t : null;
     });
     assert.ok(agTl.some((e) => e.kind === "agent.message" && e.detail.text.includes("Gemini structured reply")));
-    await api("POST", `/api/agents/${encodeURIComponent(agKey)}/end`, { confirm: true });
+    const agEnd = await api("POST", `/api/agents/${encodeURIComponent(agKey)}/end`, { confirm: true });
+    assert.equal(agEnd.status, 200);
+    assert.equal(agEnd.body.terminated, true);
+    assert.equal(agEnd.body.verified, true);
   } finally {
     await app.stop();
     fs.rmSync(tmp, { recursive: true, force: true });

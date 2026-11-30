@@ -108,10 +108,12 @@ final class AppModel {
     var eventTick = 0                          // bumps on every live event
     var banner: TimelineEvent?
 
-    // Navigation: Agents at the centre, with Terminal, Files and Settings.
+    // Navigation: Multi-Agent Desktop Environment on iPad, PhoneShell on iPhone.
+    let desktopTabs = DesktopTabStore()
     let workspace: WorkspaceStore
     let desktop: DesktopStore
     let chatBrowser: NativeChatBrowser
+    var showNewDesktopTab = false
     var section: AppSection = .agents {
         didSet { if !fixtures { UserDefaults.standard.set(section.rawValue, forKey: "nav.section") } }
     }
@@ -268,6 +270,7 @@ final class AppModel {
         overview = nil; projects = []; agents = []; liveEvents = []; followFocus = nil; focusedAgent = nil
         streamingText = [:]; streamingThinking = [:]; streamingCommandOutput = [:]
         splitTool = nil; agentContextDrafts = [:]
+        desktopTabs.reset()
         desktop.teardown()
         chatBrowser.clearBinding()
         workspace.open(project: nil); filesProject = nil
@@ -392,7 +395,17 @@ final class AppModel {
         _ = await (a, b, c, d)
     }
     func refreshProjects() async { if let p = try? await client.get("/api/projects", as: [Project].self) { projects = p } }
-    func refreshAgents() async { if let a = try? await client.get("/api/agents", as: [Agent].self) { agents = a } }
+    func refreshAgents() async {
+        if let a = try? await client.get("/api/agents", as: [Agent].self) {
+            agents = a
+            if !Device.isPhone {
+                desktopTabs.bootstrapIfNeeded(from: a)
+                if focusedAgent == nil, let active = desktopTabs.activeTab {
+                    focusedAgent = active.sessionId
+                }
+            }
+        }
+    }
     func refreshOverview() async {
         let connection = client
         if let value = try? await connection.get("/api/overview", as: Overview.self),
@@ -424,6 +437,7 @@ final class AppModel {
                 if let d = ev.detail?["delta"]?.string {
                     let next = (streamingCommandOutput[sid] ?? "") + d
                     streamingCommandOutput[sid] = next.count > 12000 ? String(next.suffix(12000)) : next
+                    desktopTabs.ingestCommandDelta(sessionId: sid, delta: d)
                 }
                 return
             case "agent.message":
@@ -442,6 +456,7 @@ final class AppModel {
         liveEvents.append(ev)
         if liveEvents.count > 600 { liveEvents.removeFirst(liveEvents.count - 600) }
         eventTick &+= 1
+        desktopTabs.ingestEvent(ev, projects: projects, agents: agents)
         updateFollow(with: ev)
         if !fixtures, ev.follow?["view"]?.string == "vnc", desktop.followAgents, !followPaused, !desktop.active {
             desktop.open(client: client, machine: activeMachine?.id, presentation: .full)
@@ -506,12 +521,28 @@ final class AppModel {
         Task { _ = try? await client.send("POST", "/api/projects/\(id)/watch", ["minutes": 60], as: WatchState.self) }
     }
 
-    /// Open a file in Files (or in the split code editor beside the active conversation on iPad).
+    /// Open a file in Files (or focus Code/Files on the active iPad desktop tab).
     func openFile(project: String, path: String, line: Int? = nil) {
         workspace.open(project: project)
         filesProject = project
         FilesState.shared.open(project: project, path: path, line: line)
-        if section == .agents && !Device.isPhone {
+        if !Device.isPhone, let tab = desktopTabs.activeTab {
+            let act = LiveAction(
+                id: "manual-open-\(project)-\(path)-\(line ?? 0)",
+                ts: Date().timeIntervalSince1970 * 1000,
+                sessionId: tab.sessionId,
+                agentLabel: "You",
+                projectId: project,
+                surface: .codeEditor,
+                origin: .liveStream,
+                title: (path as NSString).lastPathComponent,
+                subtitle: line.map { "Line \($0)" },
+                payload: .openFile(project: project, path: path, startLine: line, limit: nil),
+                sourceEvent: nil
+            )
+            tab.engine.focusAction(act)
+            tab.openApp(.code, userInitiated: true)
+        } else if section == .agents && !Device.isPhone {
             splitTool = .files
         } else {
             section = .files
@@ -532,16 +563,51 @@ final class AppModel {
         }
     }
 
-    /// Focus an agent's unified conversation in Agents.
+    /// Focus an agent's desktop tab (iPad) or conversation (iPhone).
     func showAgent(_ id: String) {
         focusedAgent = id
         section = .agents
         sheet = nil
+        if !Device.isPhone, let a = agent(id) {
+            desktopTabs.openOrSelectTab(for: a)
+        }
         if let p = agent(id)?.project, project(p) != nil {
             workspace.open(project: p)
             filesProject = p
             Task { _ = try? await client.send("POST", "/api/projects/\(p)/watch", ["minutes": 60], as: WatchState.self) }
         }
+    }
+
+    /// Strict session lifecycle: genuinely terminates the tab's agent session
+    /// on the server and verifies termination before removing the tab.
+    func terminateAndCloseTab(_ tab: AgentDesktopTab) async throws {
+        struct EndSessionResult: Decodable {
+            let ok: Bool
+            let terminated: Bool?
+            let verified: Bool?
+            let alreadyStopped: Bool?
+        }
+
+        if let a = agent(tab.sessionId), a.isLive {
+            // Only call /end for Musa-managed or structured sessions; verify server-side termination.
+            if a.managed != nil || a.isStructured {
+                let res = try await client.send(
+                    "POST",
+                    "/api/agents/\(tab.sessionId.pathSegment)/end",
+                    ["confirm": true],
+                    as: EndSessionResult.self
+                )
+                guard res.ok && (res.verified ?? true) else {
+                    throw GatewayError(status: 500, message: "Server could not verify session termination.", body: nil)
+                }
+            }
+        }
+        streamingText[tab.sessionId] = nil
+        streamingThinking[tab.sessionId] = nil
+        streamingCommandOutput[tab.sessionId] = nil
+        desktopTabs.removeTab(tab.id)
+        focusedAgent = desktopTabs.activeTab?.sessionId
+        await refreshAgents()
     }
 
     func openSplit(_ tool: SplitTool) {

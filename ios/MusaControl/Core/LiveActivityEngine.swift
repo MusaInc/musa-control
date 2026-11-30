@@ -1,0 +1,1102 @@
+import Foundation
+import Observation
+
+// MARK: - Live Surfaces & Playback Types
+
+/// Working surfaces that Musa Control automatically transitions between as an
+/// agent reads, searches, edits, runs commands, renders visuals or drives a browser.
+enum LiveSurface: String, CaseIterable, Identifiable, Hashable {
+    case codeEditor
+    case codeSearch
+    case terminal
+    case imageViewer
+    case visualArtifact
+    case browser
+    case desktop
+    case fileBrowser
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .codeEditor: return "Editor"
+        case .codeSearch: return "Search"
+        case .terminal: return "Terminal"
+        case .imageViewer: return "Images"
+        case .visualArtifact: return "Visuals"
+        case .browser: return "Browser"
+        case .desktop: return "Desktop"
+        case .fileBrowser: return "Files"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .codeEditor: return "doc.text"
+        case .codeSearch: return "magnifyingglass"
+        case .terminal: return "terminal"
+        case .imageViewer: return "photo"
+        case .visualArtifact: return "sparkles.rectangle.stack"
+        case .browser: return "safari"
+        case .desktop: return "display"
+        case .fileBrowser: return "folder"
+        }
+    }
+}
+
+/// Clearly distinguishes genuine live streams from locally reconstructed playback.
+enum PlaybackOrigin: String, Equatable, Hashable {
+    case liveStream
+    case reconstructed
+
+    var badge: String {
+        switch self {
+        case .liveStream: return "Live"
+        case .reconstructed: return "Animated"
+        }
+    }
+}
+
+enum PlaybackSpeed: String, CaseIterable, Identifiable, Equatable {
+    case slow
+    case normal
+    case fast
+    case instant
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .slow: return "0.6×"
+        case .normal: return "1×"
+        case .fast: return "2×"
+        case .instant: return "Instant"
+        }
+    }
+
+    var multiplier: Double {
+        switch self {
+        case .slow: return 0.6
+        case .normal: return 1.0
+        case .fast: return 2.0
+        case .instant: return 100.0
+        }
+    }
+}
+
+struct EditPair: Equatable, Hashable {
+    let old: String
+    let new: String
+}
+
+enum LiveActionPayload: Equatable {
+    case openFile(project: String?, path: String, startLine: Int?, limit: Int?)
+    case editFile(project: String?, path: String, diff: String?, edits: [EditPair], writtenContent: String?, revisionId: Int?, changeType: String)
+    case searchCode(project: String?, query: String, path: String?, tool: String)
+    case runCommand(sessionId: String?, command: String, description: String?, isTest: Bool, isGit: Bool, output: String?, ok: Bool?, exitCode: Int?, isRunning: Bool)
+    case showImage(project: String?, path: String?, screenshotId: Int?, title: String, via: String?)
+    case showVisual(project: String, path: String, kind: String)
+    case showBrowser(project: String?, url: String?)
+    case showDesktop(appName: String?)
+}
+
+struct LiveAction: Identifiable, Equatable {
+    let id: String
+    let ts: Double
+    let sessionId: String?
+    let agentLabel: String
+    let projectId: String?
+    let surface: LiveSurface
+    let origin: PlaybackOrigin
+    let title: String
+    let subtitle: String?
+    let payload: LiveActionPayload
+    let sourceEvent: TimelineEvent?
+
+    static func == (lhs: LiveAction, rhs: LiveAction) -> Bool {
+        lhs.id == rhs.id && lhs.ts == rhs.ts && lhs.surface == rhs.surface && lhs.payload == rhs.payload
+    }
+}
+
+struct LiveOpenFile: Identifiable, Equatable {
+    let id: String
+    let projectId: String?
+    let path: String
+    var displayName: String { (path as NSString).lastPathComponent }
+    var lastAction: String
+    var lastTs: Double
+}
+
+struct LiveTerminalEntry: Identifiable, Equatable {
+    let id: String
+    let command: String
+    let description: String?
+    var output: String
+    var isRunning: Bool
+    let isTest: Bool
+    let isGit: Bool
+    var ok: Bool?
+    var exitCode: Int?
+    let startedAt: Double
+    var origin: PlaybackOrigin
+}
+
+struct LiveImageItem: Identifiable, Equatable {
+    let id: String
+    let projectId: String?
+    let path: String?
+    let screenshotId: Int?
+    let title: String
+    let ts: Double
+    let via: String?
+}
+
+// MARK: - Activity Interpreter (Pure, Deterministic)
+
+enum LiveActivityInterpreter {
+    /// Translates any raw Musa Control `TimelineEvent` (from Claude, Codex, Gemini,
+    /// file watcher, screenshot detector, or Visualiser) into a visual `LiveAction`.
+    /// Never invents code, commands, output, or visuals.
+    static func interpret(_ ev: TimelineEvent, projects: [Project] = [], agentName: String? = nil) -> LiveAction? {
+        let label = shortAgentLabel(agentName ?? ev.detail?["agent"]?.string, session: ev.session)
+        let followView = ev.follow?["view"]?.string
+        let detail = ev.detail
+
+        switch ev.kind {
+        case "agent.read":
+            guard let path = detail?["path"]?.string ?? ev.follow?["path"]?.string, !path.isEmpty else { return nil }
+            let startLine = detail?["startLine"]?.int
+            let limit = detail?["limit"]?.int
+            let name = (path as NSString).lastPathComponent
+            return LiveAction(
+                id: ev.stableId,
+                ts: ev.ts,
+                sessionId: ev.session,
+                agentLabel: label,
+                projectId: ev.project,
+                surface: .codeEditor,
+                origin: .liveStream,
+                title: "Reading \(name)",
+                subtitle: startLine.map { "Line \($0)" },
+                payload: .openFile(project: ev.project, path: path, startLine: startLine, limit: limit),
+                sourceEvent: ev
+            )
+
+        case "agent.edit", "file.changed":
+            guard let path = detail?["path"]?.string ?? ev.follow?["path"]?.string, !path.isEmpty else { return nil }
+            if detail?["large"]?.bool == true { return nil }
+            let diff = detail?["diff"]?.string
+            var edits: [EditPair] = []
+            for item in detail?["edits"]?.array ?? [] {
+                if let old = item["old"]?.string, let new = item["new"]?.string {
+                    edits.append(EditPair(old: old, new: new))
+                }
+            }
+            let written = detail?["writtenContent"]?.string
+            let revId = detail?["revision"]?.int
+            let changeType = detail?["change"]?.string ?? detail?["changeType"]?.string ?? detail?["tool"]?.string ?? "update"
+            let name = (path as NSString).lastPathComponent
+            let verb = (changeType == "add" || changeType == "write" || changeType == "Write") ? "Writing" : (changeType == "delete" ? "Deleting" : "Editing")
+            return LiveAction(
+                id: ev.stableId,
+                ts: ev.ts,
+                sessionId: ev.session,
+                agentLabel: label,
+                projectId: ev.project,
+                surface: .codeEditor,
+                origin: .reconstructed,
+                title: "\(verb) \(name)",
+                subtitle: ev.project,
+                payload: .editFile(
+                    project: ev.project,
+                    path: path,
+                    diff: diff,
+                    edits: edits,
+                    writtenContent: written,
+                    revisionId: revId,
+                    changeType: changeType
+                ),
+                sourceEvent: ev
+            )
+
+        case "agent.command", "agent.git":
+            let cmd = detail?["command"]?.string ?? ev.title
+            if followView == "vnc" {
+                let appName = ev.follow?["app"]?.string ?? detail?["guiApp"]?.string
+                return LiveAction(
+                    id: ev.stableId,
+                    ts: ev.ts,
+                    sessionId: ev.session,
+                    agentLabel: label,
+                    projectId: ev.project,
+                    surface: .desktop,
+                    origin: .liveStream,
+                    title: appName.map { "Driving \($0)" } ?? "Desktop activity",
+                    subtitle: cmd,
+                    payload: .showDesktop(appName: appName),
+                    sourceEvent: ev
+                )
+            }
+            if followView == "preview" {
+                return LiveAction(
+                    id: ev.stableId,
+                    ts: ev.ts,
+                    sessionId: ev.session,
+                    agentLabel: label,
+                    projectId: ev.project,
+                    surface: .browser,
+                    origin: .liveStream,
+                    title: "Live Preview",
+                    subtitle: cmd,
+                    payload: .showBrowser(project: ev.project, url: ev.follow?["url"]?.string),
+                    sourceEvent: ev
+                )
+            }
+            let isGit = ev.kind == "agent.git" || detail?["isGit"]?.bool == true
+            let isTest = followView == "tests"
+            let desc = detail?["description"]?.string
+            let output = detail?["output"]?.string
+            let ok = detail?["ok"]?.bool
+            let exitCode = detail?["exitCode"]?.int
+            let hasResult = output != nil || ok != nil || exitCode != nil
+            return LiveAction(
+                id: ev.stableId,
+                ts: ev.ts,
+                sessionId: ev.session,
+                agentLabel: label,
+                projectId: ev.project,
+                surface: .terminal,
+                origin: hasResult ? .reconstructed : .liveStream,
+                title: desc?.isEmpty == false ? desc! : "$ \(cmd.prefix(80))",
+                subtitle: isTest ? "Tests" : (isGit ? "Git" : "Shell"),
+                payload: .runCommand(
+                    sessionId: ev.session,
+                    command: cmd,
+                    description: desc,
+                    isTest: isTest,
+                    isGit: isGit,
+                    output: output,
+                    ok: ok,
+                    exitCode: exitCode,
+                    isRunning: !hasResult
+                ),
+                sourceEvent: ev
+            )
+
+        case "agent.command_done", "agent.command_failed", "agent.test":
+            let cmd = detail?["command"]?.string ?? ev.title
+            let output = detail?["output"]?.string ?? ""
+            let isTest = ev.kind == "agent.test" || detail?["test"]?.bool == true
+            let ok = ev.kind == "agent.command_failed" ? false : (detail?["ok"]?.bool ?? true)
+            let exitCode = detail?["exitCode"]?.int
+            return LiveAction(
+                id: ev.stableId,
+                ts: ev.ts,
+                sessionId: ev.session,
+                agentLabel: label,
+                projectId: ev.project,
+                surface: .terminal,
+                origin: .reconstructed,
+                title: isTest ? (ok ? "Tests passed" : "Tests failed") : (ok ? "Command finished" : "Command failed"),
+                subtitle: String(cmd.prefix(100)),
+                payload: .runCommand(
+                    sessionId: ev.session,
+                    command: cmd,
+                    description: nil,
+                    isTest: isTest,
+                    isGit: false,
+                    output: output,
+                    ok: ok,
+                    exitCode: exitCode,
+                    isRunning: false
+                ),
+                sourceEvent: ev
+            )
+
+        case "agent.image", "screenshot.new":
+            let path = detail?["path"]?.string ?? detail?["rel"]?.string ?? ev.follow?["path"]?.string
+            let screenshotId = detail?["id"]?.int
+            let via = detail?["via"]?.string ?? detail?["source"]?.string
+            guard path != nil || screenshotId != nil else { return nil }
+            let name = path.map { ($0 as NSString).lastPathComponent } ?? ev.title
+            return LiveAction(
+                id: ev.stableId,
+                ts: ev.ts,
+                sessionId: ev.session,
+                agentLabel: label,
+                projectId: ev.project,
+                surface: .imageViewer,
+                origin: .liveStream,
+                title: name,
+                subtitle: via == "read" || via == "view" ? "Inspecting image" : "Generated visual",
+                payload: .showImage(project: ev.project, path: path, screenshotId: screenshotId, title: name, via: via),
+                sourceEvent: ev
+            )
+
+        case "visual.output":
+            guard let project = ev.project, let path = detail?["path"]?.string, !path.isEmpty else { return nil }
+            let kind = detail?["kind"]?.string ?? "image"
+            let name = (path as NSString).lastPathComponent
+            let isImg = kind == "image"
+            return LiveAction(
+                id: ev.stableId,
+                ts: ev.ts,
+                sessionId: ev.session,
+                agentLabel: label,
+                projectId: project,
+                surface: isImg ? .imageViewer : .visualArtifact,
+                origin: .liveStream,
+                title: name,
+                subtitle: "Visualiser · \(kind)",
+                payload: .showVisual(project: project, path: path, kind: kind),
+                sourceEvent: ev
+            )
+
+        case "agent.tool":
+            let tool = detail?["tool"]?.string ?? ev.title
+            if followView == "vnc" {
+                return LiveAction(
+                    id: ev.stableId,
+                    ts: ev.ts,
+                    sessionId: ev.session,
+                    agentLabel: label,
+                    projectId: ev.project,
+                    surface: .desktop,
+                    origin: .liveStream,
+                    title: ev.title,
+                    subtitle: tool,
+                    payload: .showDesktop(appName: tool),
+                    sourceEvent: ev
+                )
+            }
+            if followView == "search" || ["Grep", "Glob", "LS", "grep_search", "find_by_name", "search_file_content", "list_directory", "webSearch"].contains(tool) {
+                let query = detail?["query"]?.string ?? ev.follow?["query"]?.string ?? ev.title
+                let path = detail?["path"]?.string ?? ev.follow?["path"]?.string
+                return LiveAction(
+                    id: ev.stableId,
+                    ts: ev.ts,
+                    sessionId: ev.session,
+                    agentLabel: label,
+                    projectId: ev.project,
+                    surface: .codeSearch,
+                    origin: .liveStream,
+                    title: "Searching \(query.prefix(60))",
+                    subtitle: path.map { ($0 as NSString).lastPathComponent } ?? tool,
+                    payload: .searchCode(project: ev.project, query: query, path: path, tool: tool),
+                    sourceEvent: ev
+                )
+            }
+            return nil
+
+        case "build.started", "build.finished":
+            let cmd = detail?["command"]?.string ?? ev.title
+            let isRunning = ev.kind == "build.started"
+            let ok = detail?["status"]?.string == "succeeded" ? true : (detail?["status"]?.string == "failed" ? false : nil)
+            return LiveAction(
+                id: ev.stableId,
+                ts: ev.ts,
+                sessionId: ev.session,
+                agentLabel: label,
+                projectId: ev.project,
+                surface: .terminal,
+                origin: isRunning ? .liveStream : .reconstructed,
+                title: ev.title,
+                subtitle: "Build",
+                payload: .runCommand(
+                    sessionId: ev.session,
+                    command: cmd,
+                    description: ev.title,
+                    isTest: false,
+                    isGit: false,
+                    output: detail?["tail"]?.string,
+                    ok: ok,
+                    exitCode: detail?["exitCode"]?.int,
+                    isRunning: isRunning
+                ),
+                sourceEvent: ev
+            )
+
+        default:
+            return nil
+        }
+    }
+
+    static func shortAgentLabel(_ raw: String?, session: String?) -> String {
+        let s = (raw ?? session ?? "").lowercased()
+        if s.contains("claude") { return "Claude" }
+        if s.contains("codex") { return "Codex" }
+        if s.contains("gemini") || s.contains("antigravity") { return "Gemini" }
+        return "Agent"
+    }
+}
+
+// MARK: - Local Edit Reconstructor (Genuine Before/After Only)
+
+enum EditAnimationStep: Equatable {
+    case moveCursor(line: Int, col: Int)
+    case selectLines(ClosedRange<Int>)
+    case deleteLines(ClosedRange<Int>)
+    case insertLine(index: Int, text: String)
+    case settle(changedLines: Set<Int>)
+}
+
+struct ReconstructedEdit: Equatable {
+    let beforeLines: [String]
+    let afterLines: [String]
+    let steps: [EditAnimationStep]
+    let changedLines: Set<Int>       // 1-based line numbers in afterLines
+    let firstChangedLine: Int        // 1-based
+    let isReconstructed: Bool
+}
+
+enum EditReconstructor {
+    /// Reconstructs genuine before-and-after code states and animation steps from
+    /// real file content, real `Edit`/`MultiEdit` pairs, real unified diffs, or real
+    /// written file content. Never fabricates code.
+    static func reconstruct(
+        currentFileText: String?,
+        previousFileText: String? = nil,
+        diff: String? = nil,
+        edits: [EditPair] = [],
+        writtenContent: String? = nil
+    ) -> ReconstructedEdit {
+        // Case 1: Explicit previous + current text (e.g. from /api/revisions/:id)
+        if let prev = previousFileText, let curr = currentFileText, prev != curr {
+            return buildFromPair(before: prev, after: curr)
+        }
+
+        // Case 2: Exact old -> new pairs (Claude Edit/MultiEdit, Antigravity diffBlock)
+        if !edits.isEmpty {
+            if let curr = currentFileText {
+                // The file on disk is usually already in the "after" state; reconstruct
+                // the genuine "before" state by reversing the edit(s) where they match.
+                var before = curr
+                var reversedAny = false
+                for e in edits.reversed() {
+                    if !e.new.isEmpty, let range = before.range(of: e.new) {
+                        before.replaceSubrange(range, with: e.old)
+                        reversedAny = true
+                    } else if e.new.isEmpty && !e.old.isEmpty {
+                        // Pure deletion — show the deleted snippet context
+                        reversedAny = false
+                    }
+                }
+                if reversedAny && before != curr {
+                    return buildFromPair(before: before, after: curr)
+                }
+                // Or if the file on disk is still in the "before" state:
+                var after = curr
+                var appliedAny = false
+                for e in edits {
+                    if !e.old.isEmpty, let range = after.range(of: e.old) {
+                        after.replaceSubrange(range, with: e.new)
+                        appliedAny = true
+                    }
+                }
+                if appliedAny && after != curr {
+                    return buildFromPair(before: curr, after: after)
+                }
+            }
+            // Fallback to the genuine edit snippet itself (before -> after)
+            let before = edits.map(\.old).joined(separator: "\n")
+            let after = edits.map(\.new).joined(separator: "\n")
+            return buildFromPair(before: before, after: after)
+        }
+
+        // Case 3: Unified diff
+        if let diff, !diff.isEmpty {
+            let parsed = DiffParser.parse(diff)
+            if let first = parsed.first, !first.lines.isEmpty {
+                if let curr = currentFileText, let rebuilt = reconstructFromUnifiedDiff(current: curr, file: first) {
+                    return rebuilt
+                }
+                // Show the genuine hunk before/after lines
+                var before: [String] = []
+                var after: [String] = []
+                for l in first.lines {
+                    switch l.kind {
+                    case .context:
+                        before.append(l.text)
+                        after.append(l.text)
+                    case .removed:
+                        before.append(l.text)
+                    case .added:
+                        after.append(l.text)
+                    case .hunk, .meta:
+                        break
+                    }
+                }
+                return buildFromLines(before: before, after: after)
+            }
+        }
+
+        // Case 4: Full written content (new file or overwrite)
+        if let written = writtenContent, !written.isEmpty {
+            let afterLines = splitLines(written)
+            let beforeLines = previousFileText.map(splitLines) ?? []
+            return buildFromLines(before: beforeLines, after: afterLines)
+        }
+
+        // Case 5: Read-only / no diff available
+        let lines = splitLines(currentFileText ?? "")
+        return ReconstructedEdit(
+            beforeLines: lines,
+            afterLines: lines,
+            steps: [],
+            changedLines: [],
+            firstChangedLine: 1,
+            isReconstructed: false
+        )
+    }
+
+    private static func splitLines(_ text: String) -> [String] {
+        guard !text.isEmpty else { return [] }
+        return text.components(separatedBy: "\n")
+    }
+
+    private static func buildFromPair(before: String, after: String) -> ReconstructedEdit {
+        buildFromLines(before: splitLines(before), after: splitLines(after))
+    }
+
+    private static func buildFromLines(before: [String], after: [String]) -> ReconstructedEdit {
+        // Find minimal changed span (prefix/suffix trim) for smooth, accurate animation.
+        var prefix = 0
+        let minLen = min(before.count, after.count)
+        while prefix < minLen && before[prefix] == after[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < (minLen - prefix) && before[before.count - 1 - suffix] == after[after.count - 1 - suffix] {
+            suffix += 1
+        }
+
+        let removedCount = before.count - prefix - suffix
+        let addedCount = after.count - prefix - suffix
+        var steps: [EditAnimationStep] = []
+        let anchorLine = max(1, prefix + 1)
+
+        steps.append(.moveCursor(line: anchorLine, col: 0))
+        if removedCount > 0 {
+            let range = prefix...(prefix + removedCount - 1)
+            steps.append(.selectLines(range))
+            steps.append(.deleteLines(range))
+        }
+        if addedCount > 0 {
+            // Cap animated lines to keep massive edits snappy (still shows every line in final buffer!)
+            for offset in 0..<addedCount {
+                let idx = prefix + offset
+                steps.append(.insertLine(index: idx, text: after[idx]))
+            }
+        }
+
+        var changed = Set<Int>()
+        if addedCount > 0 {
+            for idx in prefix..<(prefix + addedCount) {
+                changed.insert(idx + 1) // 1-based
+            }
+        } else if removedCount > 0 {
+            changed.insert(min(max(1, prefix + 1), max(1, after.count)))
+        }
+        steps.append(.settle(changedLines: changed))
+
+        return ReconstructedEdit(
+            beforeLines: before,
+            afterLines: after,
+            steps: steps,
+            changedLines: changed,
+            firstChangedLine: anchorLine,
+            isReconstructed: true
+        )
+    }
+
+    private static func reconstructFromUnifiedDiff(current: String, file: DiffFile) -> ReconstructedEdit? {
+        let afterLines = splitLines(current)
+        var changed = Set<Int>()
+        var firstLine: Int?
+        for l in file.lines {
+            if l.kind == .added, let n = l.newNo {
+                changed.insert(n)
+                if firstLine == nil { firstLine = n }
+            }
+        }
+        // Reverse-apply hunks onto `afterLines` to recover genuine `beforeLines`.
+        var beforeLines = afterLines
+        var hunks: [(newStart: Int, lines: [DiffLine])] = []
+        var curStart: Int?
+        var curLines: [DiffLine] = []
+        for l in file.lines {
+            if l.kind == .hunk {
+                if let s = curStart { hunks.append((s, curLines)) }
+                curStart = parseHunkNewStart(l.text)
+                curLines = []
+            } else if l.kind != .meta {
+                curLines.append(l)
+            }
+        }
+        if let s = curStart { hunks.append((s, curLines)) }
+        guard !hunks.isEmpty else { return nil }
+
+        // Apply hunks in reverse order so indices stay valid.
+        for hunk in hunks.reversed() {
+            let startIdx = max(0, hunk.newStart - 1)
+            let newBlock = hunk.lines.filter { $0.kind == .context || $0.kind == .added }.map(\.text)
+            let oldBlock = hunk.lines.filter { $0.kind == .context || $0.kind == .removed }.map(\.text)
+            if startIdx + newBlock.count <= beforeLines.count {
+                let slice = Array(beforeLines[startIdx..<(startIdx + newBlock.count)])
+                if slice == newBlock {
+                    beforeLines.replaceSubrange(startIdx..<(startIdx + newBlock.count), with: oldBlock)
+                }
+            }
+        }
+
+        if beforeLines == afterLines {
+            // Diff didn't match current file verbatim (e.g. subsequent edits happened).
+            // Still highlight the real changed lines without faking a before state.
+            let line = firstLine ?? 1
+            return ReconstructedEdit(
+                beforeLines: afterLines,
+                afterLines: afterLines,
+                steps: [.moveCursor(line: line, col: 0), .settle(changedLines: changed)],
+                changedLines: changed,
+                firstChangedLine: line,
+                isReconstructed: true
+            )
+        }
+        return buildFromLines(before: beforeLines, after: afterLines)
+    }
+
+    private static func parseHunkNewStart(_ header: String) -> Int? {
+        guard let plus = header.firstIndex(of: "+") else { return nil }
+        let rest = header[header.index(after: plus)...]
+        let digits = rest.prefix { $0.isNumber }
+        return Int(digits)
+    }
+}
+
+// MARK: - Live Activity Engine (Follow Agent + Adaptive Playback Queue)
+
+@MainActor
+@Observable
+final class LiveActivityEngine {
+    // Follow Agent controls (auto-following ON by default)
+    var isFollowing: Bool = true
+    var isPaused: Bool = false
+    var speed: PlaybackSpeed = .normal
+    var pinnedSurface: LiveSurface? = nil
+    var pinnedFilePath: String? = nil
+    var cinemaMode: Bool = false
+
+    // Session & stage state
+    var activeSessionId: String? = nil
+    var currentAction: LiveAction? = nil
+    var activeSurface: LiveSurface = .codeEditor
+    var history: [LiveAction] = []
+    var historyIndex: Int = -1
+    var pendingQueue: [LiveAction] = []
+
+    // Rich surface state
+    var openFiles: [LiveOpenFile] = []
+    var terminalEntries: [LiveTerminalEntry] = []
+    var activeTerminalEntryId: String? = nil
+    var sessionImages: [LiveImageItem] = []
+    var activeImageId: String? = nil
+    var previousImageId: String? = nil
+
+    /// Bumps whenever an animation should restart or advance.
+    var playbackTick: Int = 0
+
+    private let maxHistory = 120
+    private let maxQueue = 40
+    private let maxTerminalEntries = 24
+    private let maxOpenFiles = 16
+    private let maxImages = 40
+
+    var queuedCount: Int { pendingQueue.count }
+    var canStepBack: Bool { historyIndex > 0 }
+    var canStepForward: Bool { historyIndex >= 0 && historyIndex < history.count - 1 }
+    var isAtLatest: Bool { history.isEmpty || (historyIndex == history.count - 1 && pendingQueue.isEmpty) }
+    var isPinned: Bool { pinnedSurface != nil || pinnedFilePath != nil }
+
+    /// Automatically accelerates animations when real agent activity arrives
+    /// faster than it can be played back.
+    var effectiveSpeedMultiplier: Double {
+        if speed == .instant { return 100.0 }
+        let base = speed.multiplier
+        switch pendingQueue.count {
+        case 0...2: return base
+        case 3...5: return base * 2.2
+        case 6...9: return base * 4.5
+        default: return 100.0
+        }
+    }
+
+    // MARK: - Ingestion
+
+    func ingest(_ event: TimelineEvent, projects: [Project] = [], agentName: String? = nil) {
+        // Filter to active session if one is focused (still accept project-scoped visuals/screenshots)
+        if let active = activeSessionId, let evSession = event.session, evSession != active {
+            return
+        }
+        guard let action = LiveActivityInterpreter.interpret(event, projects: projects, agentName: agentName) else {
+            return
+        }
+        // Deduplicate by stable ID
+        if history.last?.id == action.id || pendingQueue.last?.id == action.id {
+            return
+        }
+
+        // Always update backing surface collections immediately (even if paused!)
+        recordSurfaceArtifacts(for: action)
+
+        // Append to history
+        history.append(action)
+        if history.count > maxHistory {
+            let overflow = history.count - maxHistory
+            history.removeFirst(overflow)
+            historyIndex = max(0, historyIndex - overflow)
+        }
+
+        // If paused or user is inspecting older history, queue without disrupting the screen
+        guard isFollowing && !isPaused else {
+            enqueue(action)
+            return
+        }
+
+        // Respect pinned surface or file
+        if let pinnedFile = pinnedFilePath {
+            if case .editFile(_, let p, _, _, _, _, _) = action.payload, p == pinnedFile {
+                present(action)
+            } else if case .openFile(_, let p, _, _) = action.payload, p == pinnedFile {
+                present(action)
+            }
+            return
+        }
+        if let pinned = pinnedSurface, pinned != action.surface {
+            return
+        }
+
+        // If an edit is currently animating and queue already has items, queue + coalesce
+        if !pendingQueue.isEmpty {
+            enqueue(action)
+            return
+        }
+
+        present(action)
+    }
+
+    /// Streams genuine live command output into the active terminal entry.
+    func ingestCommandDelta(sessionId: String, delta: String) {
+        if let active = activeSessionId, active != sessionId { return }
+        if let idx = terminalEntries.lastIndex(where: { $0.isRunning }) {
+            let combined = terminalEntries[idx].output + delta
+            terminalEntries[idx].output = combined.count > 24_000 ? String(combined.suffix(24_000)) : combined
+            terminalEntries[idx].origin = .liveStream
+        } else {
+            let entry = LiveTerminalEntry(
+                id: "live-\(sessionId)-\(Int(Date().timeIntervalSince1970))",
+                command: "Live command output",
+                description: nil,
+                output: String(delta.suffix(24_000)),
+                isRunning: true,
+                isTest: false,
+                isGit: false,
+                ok: nil,
+                exitCode: nil,
+                startedAt: Date().timeIntervalSince1970 * 1000,
+                origin: .liveStream
+            )
+            appendTerminalEntry(entry)
+        }
+    }
+
+    /// Seeds the stage when switching to an existing agent session.
+    func seedSession(_ sessionId: String?, events: [TimelineEvent], projects: [Project] = [], agentName: String? = nil) {
+        let switched = activeSessionId != sessionId
+        activeSessionId = sessionId
+        if switched {
+            history = []
+            historyIndex = -1
+            pendingQueue = []
+            openFiles = []
+            terminalEntries = []
+            activeTerminalEntryId = nil
+            sessionImages = []
+            activeImageId = nil
+            previousImageId = nil
+            currentAction = nil
+            pinnedSurface = nil
+            pinnedFilePath = nil
+        }
+
+        let interpreted = events.compactMap { LiveActivityInterpreter.interpret($0, projects: projects, agentName: agentName) }
+        guard !interpreted.isEmpty else { return }
+
+        var seenIds = Set(history.map(\.id))
+        for action in interpreted where !seenIds.contains(action.id) {
+            seenIds.insert(action.id)
+            recordSurfaceArtifacts(for: action)
+            history.append(action)
+        }
+        if history.count > maxHistory {
+            history.removeFirst(history.count - maxHistory)
+        }
+        if currentAction == nil || (isFollowing && !isPaused && switched) {
+            if let last = history.last {
+                present(last, jumpToEnd: true)
+            }
+        }
+    }
+
+    // MARK: - Playback & Follow Controls
+
+    func pauseFollowing() {
+        isPaused = true
+        isFollowing = false
+    }
+
+    func resumeFollowing() {
+        isPaused = false
+        isFollowing = true
+        if !pendingQueue.isEmpty {
+            let next = pendingQueue.removeFirst()
+            present(next)
+        } else if let last = history.last, historyIndex != history.count - 1 {
+            present(last)
+        }
+    }
+
+    func togglePause() {
+        if isPaused || !isFollowing { resumeFollowing() } else { pauseFollowing() }
+    }
+
+    func catchUpInstantly() {
+        pendingQueue.removeAll()
+        isPaused = false
+        isFollowing = true
+        pinnedSurface = nil
+        pinnedFilePath = nil
+        if let last = history.last {
+            present(last, jumpToEnd: true)
+        }
+    }
+
+    func togglePinCurrent() {
+        if isPinned {
+            unpin()
+        } else {
+            pinnedSurface = activeSurface
+            if case .editFile(_, let p, _, _, _, _, _) = currentAction?.payload {
+                pinnedFilePath = p
+            } else if case .openFile(_, let p, _, _) = currentAction?.payload {
+                pinnedFilePath = p
+            }
+        }
+    }
+
+    func unpin() {
+        pinnedSurface = nil
+        pinnedFilePath = nil
+    }
+
+    func stepBack() {
+        guard canStepBack else { return }
+        isPaused = true
+        isFollowing = false
+        historyIndex -= 1
+        let action = history[historyIndex]
+        applyPresentation(action)
+    }
+
+    func stepForward() {
+        guard canStepForward else { return }
+        historyIndex += 1
+        let action = history[historyIndex]
+        applyPresentation(action)
+        if historyIndex == history.count - 1 && pendingQueue.isEmpty {
+            isPaused = false
+            isFollowing = true
+        }
+    }
+
+    func jumpToHistory(_ index: Int) {
+        guard history.indices.contains(index) else { return }
+        isPaused = index < history.count - 1
+        isFollowing = !isPaused
+        historyIndex = index
+        applyPresentation(history[index])
+    }
+
+    /// Focuses a specific action (e.g. tapped from the conversation) without
+    /// interrupting the running agent.
+    func focusAction(_ action: LiveAction) {
+        isPaused = true
+        isFollowing = false
+        recordSurfaceArtifacts(for: action)
+        if let idx = history.lastIndex(where: { $0.id == action.id }) {
+            historyIndex = idx
+        } else {
+            history.append(action)
+            historyIndex = history.count - 1
+        }
+        applyPresentation(action)
+    }
+
+    func selectSurfaceManually(_ surface: LiveSurface) {
+        activeSurface = surface
+        // Manual switch pauses auto-following so the user isn't yanked away
+        isPaused = true
+        isFollowing = false
+    }
+
+    /// Called by an animating surface (e.g. LiveCodeEditorView) when its current
+    /// animation finishes so the next queued action can play smoothly.
+    func notifyAnimationFinished() {
+        guard isFollowing && !isPaused, !pendingQueue.isEmpty else { return }
+        let next = pendingQueue.removeFirst()
+        present(next)
+    }
+
+    // MARK: - Internal Queueing & Coalescing
+
+    private func enqueue(_ action: LiveAction) {
+        // Consolidate rapid consecutive edits to the same file or duplicate reads
+        if let last = pendingQueue.last {
+            if case .editFile(_, let p1, _, _, _, _, _) = last.payload,
+               case .editFile(_, let p2, _, _, _, _, _) = action.payload,
+               p1 == p2 {
+                pendingQueue[pendingQueue.count - 1] = action
+                return
+            }
+            if case .openFile(_, let p1, _, _) = last.payload,
+               case .openFile(_, let p2, _, _) = action.payload,
+               p1 == p2 {
+                pendingQueue[pendingQueue.count - 1] = action
+                return
+            }
+        }
+        pendingQueue.append(action)
+        if pendingQueue.count > maxQueue {
+            pendingQueue.removeFirst(pendingQueue.count - maxQueue)
+        }
+    }
+
+    private func present(_ action: LiveAction, jumpToEnd: Bool = false) {
+        if let idx = history.lastIndex(where: { $0.id == action.id }) {
+            historyIndex = idx
+        } else {
+            historyIndex = max(0, history.count - 1)
+        }
+        applyPresentation(action)
+        if jumpToEnd {
+            playbackTick &+= 1
+        }
+    }
+
+    private func applyPresentation(_ action: LiveAction) {
+        currentAction = action
+        activeSurface = action.surface
+        playbackTick &+= 1
+    }
+
+    private func recordSurfaceArtifacts(for action: LiveAction) {
+        switch action.payload {
+        case .openFile(let project, let path, _, _):
+            upsertOpenFile(projectId: project, path: path, label: "Read", ts: action.ts)
+
+        case .editFile(let project, let path, _, _, _, _, let changeType):
+            let label = (changeType == "add" || changeType == "write" || changeType == "Write") ? "Wrote" : "Edited"
+            upsertOpenFile(projectId: project, path: path, label: label, ts: action.ts)
+
+        case .runCommand(_, let cmd, let desc, let isTest, let isGit, let output, let ok, let exitCode, let isRunning):
+            if !isRunning, let idx = terminalEntries.lastIndex(where: { $0.command == cmd && $0.isRunning }) {
+                terminalEntries[idx].isRunning = false
+                if let output, !output.isEmpty { terminalEntries[idx].output = output }
+                terminalEntries[idx].ok = ok
+                terminalEntries[idx].exitCode = exitCode
+                activeTerminalEntryId = terminalEntries[idx].id
+            } else {
+                let entry = LiveTerminalEntry(
+                    id: action.id,
+                    command: cmd,
+                    description: desc,
+                    output: output ?? "",
+                    isRunning: isRunning,
+                    isTest: isTest,
+                    isGit: isGit,
+                    ok: ok,
+                    exitCode: exitCode,
+                    startedAt: action.ts,
+                    origin: action.origin
+                )
+                appendTerminalEntry(entry)
+            }
+
+        case .showImage(let project, let path, let screenshotId, let title, let via):
+            let item = LiveImageItem(
+                id: action.id,
+                projectId: project,
+                path: path,
+                screenshotId: screenshotId,
+                title: title,
+                ts: action.ts,
+                via: via
+            )
+            appendImageItem(item)
+
+        case .showVisual(let project, let path, let kind) where kind == "image":
+            let item = LiveImageItem(
+                id: action.id,
+                projectId: project,
+                path: path,
+                screenshotId: nil,
+                title: (path as NSString).lastPathComponent,
+                ts: action.ts,
+                via: "visual"
+            )
+            appendImageItem(item)
+
+        default:
+            break
+        }
+    }
+
+    private func upsertOpenFile(projectId: String?, path: String, label: String, ts: Double) {
+        let key = "\(projectId ?? ""):\(path)"
+        if let idx = openFiles.firstIndex(where: { $0.id == key }) {
+            openFiles[idx].lastAction = label
+            openFiles[idx].lastTs = ts
+            let item = openFiles.remove(at: idx)
+            openFiles.insert(item, at: 0)
+        } else {
+            openFiles.insert(LiveOpenFile(id: key, projectId: projectId, path: path, lastAction: label, lastTs: ts), at: 0)
+            if openFiles.count > maxOpenFiles {
+                openFiles.removeLast(openFiles.count - maxOpenFiles)
+            }
+        }
+    }
+
+    private func appendTerminalEntry(_ entry: LiveTerminalEntry) {
+        if let idx = terminalEntries.firstIndex(where: { $0.id == entry.id }) {
+            terminalEntries[idx] = entry
+        } else {
+            terminalEntries.append(entry)
+            if terminalEntries.count > maxTerminalEntries {
+                terminalEntries.removeFirst(terminalEntries.count - maxTerminalEntries)
+            }
+        }
+        activeTerminalEntryId = entry.id
+    }
+
+    private func appendImageItem(_ item: LiveImageItem) {
+        if let existing = activeImageId, existing != item.id {
+            previousImageId = existing
+        }
+        if !sessionImages.contains(where: { $0.id == item.id }) {
+            sessionImages.append(item)
+            if sessionImages.count > maxImages {
+                sessionImages.removeFirst(sessionImages.count - maxImages)
+            }
+        }
+        activeImageId = item.id
+    }
+}

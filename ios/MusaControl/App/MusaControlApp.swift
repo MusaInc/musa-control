@@ -78,36 +78,48 @@ struct WorkspaceCommands: Commands {
     let app: AppModel
 
     var body: some Commands {
-        CommandMenu("Navigate") {
-            ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { i, s in
-                Button(s.title) { app.go(s) }
-                    .keyboardShortcut(KeyEquivalent(Character(String(i + 1))), modifiers: .command)
+        CommandMenu("Desktop") {
+            Button("New Agent Desktop Tab…") { app.showNewDesktopTab = true }
+                .keyboardShortcut("t", modifiers: .command)
+            Divider()
+            ForEach(0..<9, id: \.self) { idx in
+                Button("Switch to Tab \(idx + 1)") {
+                    if app.desktopTabs.tabs.indices.contains(idx) {
+                        let t = app.desktopTabs.tabs[idx]
+                        app.desktopTabs.selectTab(t.id)
+                        app.focusedAgent = t.sessionId
+                    }
+                }
+                .keyboardShortcut(KeyEquivalent(Character(String(idx + 1))), modifiers: .command)
             }
+            Divider()
+            Button("Follow Agent (Auto Control)") {
+                app.desktopTabs.activeTab?.returnToAgentControl()
+            }.keyboardShortcut("l", modifiers: [.control, .command])
+            Button("Pause / Manual Control") {
+                app.desktopTabs.activeTab?.takeManualControl()
+            }.keyboardShortcut("p", modifiers: [.control, .command])
+            Button("Toggle Fullscreen App") {
+                if let tab = app.desktopTabs.activeTab, let appKind = tab.fullscreenApp ?? tab.focusedApp {
+                    tab.toggleFullscreen(appKind, userInitiated: true)
+                }
+            }.keyboardShortcut("f", modifiers: [.control, .command])
             Divider()
             Button("Quick Switcher…") { app.showSwitcher = true }.keyboardShortcut("k", modifiers: .command)
             Button("Quick Open File…") { app.showQuickOpen = true }.keyboardShortcut("p", modifiers: .command)
-            Button("Toggle Sidebar") { withAnimation(.snappy(duration: 0.2)) { app.sidebarExpanded.toggle() } }.keyboardShortcut("0", modifiers: .command)
-            Divider()
             Button("Machines & AI…") { app.sheet = .machines }.keyboardShortcut(",", modifiers: [.command, .shift])
-            Button("Settings") { app.go(.settings) }.keyboardShortcut(",", modifiers: .command)
+            Button("Settings") { app.sheet = .settings }.keyboardShortcut(",", modifiers: .command)
             Button("Refresh") { Task { await app.refreshAll() } }.keyboardShortcut("r", modifiers: [.command, .shift])
         }
         CommandMenu("Agent") {
-            Button("New Agent Task…") {
-                app.launcherProject = app.agent(app.focusedAgent)?.project ?? app.filesProject ?? app.projects.first?.id
-                app.showLauncher = true
-            }.keyboardShortcut("n", modifiers: [.command, .shift])
+            Button("New Agent Desktop…") { app.showNewDesktopTab = true }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
             Button("Interrupt Agent") { interruptFocusedAgent() }.keyboardShortcut(".", modifiers: .command)
-            Button("Git & Builds") { app.openGitBuilds(project: nil) }.keyboardShortcut("g", modifiers: [.command, .shift])
             Divider()
-            Button("New Terminal") { app.showTerminal(tmux: nil) }.keyboardShortcut("t", modifiers: .command)
-            Divider()
-            Button("Split Live Browser") { app.openSplit(.browser) }.keyboardShortcut("b", modifiers: [.control, .command])
-            Button("Split Remote Desktop") { app.openSplit(.desktop) }.keyboardShortcut("v", modifiers: [.control, .command])
-            Button("Split Code Editor") { app.openSplit(.files) }.keyboardShortcut("e", modifiers: [.control, .command])
-            Button("Split Terminal") { app.openSplit(.terminal) }.keyboardShortcut("t", modifiers: [.control, .command])
-            if app.splitTool != nil {
-                Button("Close Split Panel") { app.closeSplit() }.keyboardShortcut("w", modifiers: [.control, .command])
+            ForEach(DesktopAppKind.allCases) { kind in
+                Button("Open \(kind.title)") {
+                    app.desktopTabs.activeTab?.openApp(kind, userInitiated: true)
+                }
             }
             Divider()
             Button(app.showFullScreenDesktop ? "Close Remote Desktop" : "Full-Screen Remote Desktop") { app.toggleDesktop() }

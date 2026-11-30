@@ -736,27 +736,95 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     return { ok: true, status: statusOf(s).status };
   }
 
-  // Ends a session Musa Control launched. Sessions started elsewhere are
-  // never killed from here.
+  function isPidAlive(pid) {
+    if (!pid || pid <= 1) return false;
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  }
+
+  async function terminateTree(rootPid) {
+    if (!rootPid || rootPid <= 1) return { killed: [], verified: true };
+    const pids = (await processTree(rootPid)).filter((p) => p > 1 && p !== process.pid);
+    // Resume first in case the session was paused (SIGSTOP blocks SIGTERM)
+    for (const p of [...pids].reverse()) { try { process.kill(p, "SIGCONT"); } catch {} }
+    for (const p of [...pids].reverse()) { try { process.kill(p, "SIGTERM"); } catch {} }
+
+    const deadline = Date.now() + 1800;
+    while (Date.now() < deadline) {
+      if (!pids.some(isPidAlive)) return { killed: pids, verified: true };
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    // Escalate to SIGKILL for any stubborn session-owned child processes
+    for (const p of [...pids].reverse()) {
+      if (isPidAlive(p)) { try { process.kill(p, "SIGKILL"); } catch {} }
+    }
+    const killDeadline = Date.now() + 800;
+    while (Date.now() < killDeadline) {
+      if (!pids.some(isPidAlive)) return { killed: pids, verified: true };
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    return { killed: pids, verified: !pids.some(isPidAlive) };
+  }
+
+  // Strictly ends a session Musa Control owns: cancels active work, terminates
+  // the session process tree and child processes, cleans up tmux/queues/state,
+  // and verifies termination server-side before returning.
   async function end(id) {
     const s = get(id);
     const runner = structuredRunners.get(s.key);
     if (runner) {
-      await runner.stop();
+      const rootPid = runner.pid || s.pid;
+      try { await runner.interrupt(); } catch {}
+      try { await runner.stop(); } catch {}
+      const result = await terminateTree(rootPid);
       structuredRunners.delete(s.key);
+      paused.delete(s.key);
+      s.queued = [];
+      s.approval = null;
       if (s.managed?.id) db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), s.managed.id);
-      events.emit({ kind: "agent.ended", project: s.project, session: s.key, title: `Ended ${agentName(s.agent)} session`, detail: { runtime: "structured" } });
+      events.emit({
+        kind: "agent.ended",
+        project: s.project,
+        session: s.key,
+        title: `Ended ${agentName(s.agent)} session`,
+        detail: { runtime: "structured", verified: result.verified, pidsKilled: result.killed.length },
+      });
       s.managed = null; s.pid = null; s.turn = "idle";
-      return { ok: true };
+      return { ok: true, terminated: true, verified: result.verified, pidsKilled: result.killed.length };
     }
-    if (!s.managed) throw Object.assign(new Error("Only sessions launched from Musa Control can be ended here."), { status: 403 });
-    try { await tmux.sendKeys(s.managed.tmux, ["C-c"]); await new Promise((r) => setTimeout(r, 400)); await tmux.sendKeys(s.managed.tmux, ["C-c"]); } catch {}
-    await new Promise((r) => setTimeout(r, 1500));
-    await tmux.kill(s.managed.tmux);
-    db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), s.managed.id);
-    events.emit({ kind: "agent.ended", project: s.project, session: s.key, title: `Ended ${agentName(s.agent)} session`, detail: { tmux: s.managed.tmux } });
-    s.managed = null; s.tmux = null;
-    return { ok: true };
+    if (s.managed) {
+      const rootPid = s.pid;
+      const tmuxName = s.managed.tmux;
+      if (paused.has(s.key)) {
+        try { await resumeAgent(id); } catch {}
+      }
+      try { await tmux.sendKeys(tmuxName, ["C-c"]); await new Promise((r) => setTimeout(r, 250)); await tmux.sendKeys(tmuxName, ["C-c"]); } catch {}
+      const result = await terminateTree(rootPid);
+      await tmux.kill(tmuxName).catch(() => {});
+      const tmuxGone = !(await tmux.hasSession(tmuxName).catch(() => false));
+      const verified = result.verified && tmuxGone;
+      paused.delete(s.key);
+      s.queued = [];
+      s.approval = null;
+      db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), s.managed.id);
+      events.emit({
+        kind: "agent.ended",
+        project: s.project,
+        session: s.key,
+        title: `Ended ${agentName(s.agent)} session`,
+        detail: { tmux: tmuxName, verified, pidsKilled: result.killed.length },
+      });
+      s.managed = null; s.tmux = null; s.pid = null; s.turn = "idle";
+      return { ok: true, terminated: true, verified, pidsKilled: result.killed.length };
+    }
+    // Already stopped / historical session (no live process to kill)
+    if (!s.pid && !s.tmux) {
+      paused.delete(s.key);
+      s.queued = [];
+      s.approval = null;
+      return { ok: true, terminated: true, verified: true, alreadyStopped: true };
+    }
+    throw Object.assign(new Error("Only sessions launched from Musa Control can be ended here."), { status: 403 });
   }
 
   async function screen(id, { ansi = true, lines = 200 } = {}) {

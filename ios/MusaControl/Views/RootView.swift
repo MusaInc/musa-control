@@ -14,7 +14,7 @@ struct RootView: View {
             } else if Device.isPhone {
                 PhoneShell()
             } else {
-                PadShell()
+                MultiAgentDesktopShell()
             }
         }
         .background(Theme.bg.ignoresSafeArea())
