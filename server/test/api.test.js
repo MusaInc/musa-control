@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import bcrypt from "bcryptjs";
 import WebSocket from "ws";
@@ -161,6 +162,145 @@ test("new images in the project appear as screenshots with thumbnails", async ()
   assert.equal(shot.width, 640);
   const thumb = await fetch(`${base}/api/screenshots/${shot.id}/image?w=200`, { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(thumb.headers.get("content-type"), "image/jpeg");
+});
+
+test("agent image events wait for files and preserve each version across deletion", async () => {
+  const hidden = path.join(tmp, ".cache", "renders");
+  fs.mkdirSync(hidden, { recursive: true });
+  const image = fs.readFileSync(path.join(proj, "shot.png"));
+  const file = path.join(hidden, "contact sheet.png");
+  const staged = fs.openSync(file, "w");
+  fs.writeSync(staged, image.subarray(0, image.length >> 1));
+
+  const key = "test-image-session";
+  const ts = new Date().toISOString();
+  const dir = path.join(claudeDir, "image-session");
+  fs.mkdirSync(dir);
+  const transcript = path.join(dir, `${key}.jsonl`);
+  const read = (uuid, file_path) => JSON.stringify({
+    type: "assistant", uuid, sessionId: key, cwd: hidden, timestamp: ts,
+    message: { content: [{ type: "tool_use", id: uuid, name: "Read", input: { file_path } }] },
+  }) + "\n";
+  fs.writeFileSync(transcript, read("view1", "./contact sheet.png"));
+  await app.agents.pollTranscripts();
+
+  const timeline = `/api/agents/claude%3A${key}/timeline`;
+  const event = (await api("GET", timeline)).body.find((row) => row.kind === "agent.image");
+  assert.equal(event.detail.path, file);
+  const request = `/api/images/events/${event.id}`;
+  assert.equal((await api("GET", request, null, { tok: null })).status, 401);
+  assert.equal((await api("GET", request + "?path=/tmp/a.png", null, { tok: null })).status, 401);
+  const fetchImage = (resource, headers = {}) => fetch(base + resource, { headers: { Authorization: `Bearer ${token}`, ...headers } });
+  const pending = fetchImage(request);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal((await api("GET", "/api/screenshots?session=claude%3A" + key)).body.length, 0);
+  fs.writeSync(staged, image.subarray(image.length >> 1));
+  fs.closeSync(staged);
+  const response = await pending;
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), image);
+  const [first] = (await api("GET", "/api/screenshots?session=claude%3A" + key)).body;
+  assert.ok(first.version);
+
+  execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720", "-frames:v", "1", "-threads", "1", "-y", file]);
+  const replacement = fs.readFileSync(file);
+  fs.appendFileSync(transcript, read("view2", file));
+  await app.agents.pollTranscripts();
+  const secondEvent = (await api("GET", timeline)).body.filter((row) => row.kind === "agent.image").at(-1);
+  const latest = await fetchImage(`/api/images/events/${secondEvent.id}`);
+  assert.equal(latest.status, 200);
+  assert.deepEqual(Buffer.from(await latest.arrayBuffer()), replacement);
+  fs.unlinkSync(file);
+
+  const [current] = (await api("GET", "/api/screenshots?session=claude%3A" + key)).body;
+  assert.equal(current.id, first.id);
+  assert.notEqual(current.version, first.version);
+  const gallery = `/api/screenshots/${current.id}/image`;
+  assert.deepEqual(Buffer.from(await (await fetchImage(request)).arrayBuffer()), image);
+  assert.deepEqual(Buffer.from(await (await fetchImage(gallery + "?v=" + first.version)).arrayBuffer()), image);
+  assert.equal((await fetchImage(gallery + "?v=../other.png")).status, 404);
+  const range = await fetchImage(gallery, { Range: "bytes=0-63" });
+  assert.equal(range.status, 206);
+  assert.deepEqual(Buffer.from(await range.arrayBuffer()), replacement.subarray(0, 64));
+  const previews = await Promise.all([fetchImage(gallery + "?w=480"), fetchImage(gallery + "?w=480")]);
+  for (const preview of previews) {
+    assert.equal(preview.status, 200);
+    assert.equal(preview.headers.get("content-type"), "image/jpeg");
+    const bytes = Buffer.from(await preview.arrayBuffer());
+    assert.deepEqual(bytes.subarray(-2), Buffer.from([255, 217]));
+  }
+});
+
+test("a missing agent image reports an error and recovers when retried", async () => {
+  const file = path.join(tmp, "late.webp");
+  const event = app.events.emit({ kind: "agent.image", session: "codex:expired", detail: { path: file }, title: "Late render" });
+  const request = `/api/images/events/${event.id}`;
+  const unavailable = await api("GET", request);
+  assert.equal(unavailable.status, 404);
+  assert.match(unavailable.body.error, /missing/);
+  execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=240x120", "-frames:v", "1", "-threads", "1", file]);
+  const restored = await fetch(base + request, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(restored.status, 200);
+  assert.equal(restored.headers.get("content-type"), "image/webp");
+  assert.deepEqual(Buffer.from(await restored.arrayBuffer()), fs.readFileSync(file));
+});
+
+test("large contact sheets stream in full and generate a bounded preview", async () => {
+  const file = path.join(tmp, ".large contact sheet.bmp");
+  execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=6300x3500", "-frames:v", "1", "-threads", "1", file]);
+  const event = app.events.emit({ kind: "agent.image", session: "codex:large-image", detail: { path: file }, title: "Large contact sheet" });
+  const url = base + `/api/images/events/${event.id}`;
+  const headers = { Authorization: `Bearer ${token}` };
+  const full = await fetch(url, { headers });
+  const size = fs.statSync(file).size;
+  assert.ok(size > 60 * 1024 * 1024);
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get("content-type"), "image/bmp");
+  assert.equal(Number(full.headers.get("content-length")), size);
+  const digest = async (stream) => {
+    const hash = createHash("sha256");
+    for await (const chunk of stream) hash.update(chunk);
+    return hash.digest("hex");
+  };
+  assert.equal(await digest(full.body), await digest(fs.createReadStream(file)));
+  const thumb = await fetch(url + "?w=960", { headers });
+  assert.equal(thumb.headers.get("content-type"), "image/jpeg");
+  assert.ok((await thumb.arrayBuffer()).byteLength < size / 10);
+});
+
+test("replays actual WorldState agent image records through the authenticated gateway", { skip: !process.env.MUSA_WORLDSTATE_TRANSCRIPT }, async () => {
+  const original = process.env.MUSA_WORLDSTATE_TRANSCRIPT;
+  const dir = path.join(claudeDir, "worldstate");
+  fs.mkdirSync(dir);
+  const lines = fs.readFileSync(original, "utf8").split("\n").flatMap((line) => {
+    if (!line.includes("ws-final")) return [];
+    const record = JSON.parse(line);
+    if (record.type !== "assistant" || !Array.isArray(record.message?.content)) return [];
+    const relevant = record.message.content.filter((part) => part.name === "Read" &&
+      /\/(?:jt\.jpg|c_face\.jpg|ade_coat__idle__hem_back__neutral\.png)$/.test(part.input?.file_path));
+    return relevant.length ? [{ ...record, message: { ...record.message, content: relevant } }] : [];
+  });
+  assert.ok(lines.length >= 3, "the transcript contains the actual contact sheet, portrait and render");
+  fs.writeFileSync(path.join(dir, "worldstate.jsonl"), lines.map((record) => JSON.stringify(record)).join("\n") + "\n");
+  await app.agents.pollTranscripts();
+  const session = `claude:${lines[0].sessionId}`;
+  const timeline = (await api("GET", `/api/agents/${encodeURIComponent(session)}/timeline`)).body;
+  for (const basename of ["jt.jpg", "c_face.jpg", "ade_coat__idle__hem_back__neutral.png"]) {
+    const event = timeline.find((row) => row.kind === "agent.image" && row.detail.path.endsWith("/" + basename));
+    assert.ok(event, basename);
+    for (const query of ["", "?w=960"]) {
+      const response = await fetch(base + `/api/images/events/${event.id}` + query, { headers: { Authorization: `Bearer ${token}` } });
+      assert.equal(response.status, 200, basename);
+      const data = Buffer.from(await response.arrayBuffer());
+      if (query) {
+        assert.equal(response.headers.get("content-type"), "image/jpeg");
+        assert.deepEqual(data.subarray(-2), Buffer.from([255, 217]));
+      } else assert.deepEqual(data, fs.readFileSync(event.detail.path));
+    }
+  }
+  const photos = (await api("GET", "/api/screenshots?session=" + encodeURIComponent(session))).body;
+  assert.ok(photos.length >= 3);
 });
 
 test("git status, stage, commit, and push requires confirmation", async () => {

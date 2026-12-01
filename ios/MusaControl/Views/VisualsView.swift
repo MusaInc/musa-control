@@ -17,22 +17,25 @@ struct ScreenshotGallery: View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 10)], spacing: 12) {
                 ForEach(shots) { s in
-                    Button { open = s } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            AuthImage(path: "/api/screenshots/\(s.id)/image", query: ["w": "480"], contentMode: .fill)
-                                .frame(height: 130).frame(maxWidth: .infinity).clipped().clipShape(RoundedRectangle(cornerRadius: 6))
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(compareA?.id == s.id ? Theme.accent : Theme.line, lineWidth: compareA?.id == s.id ? 2 : 1))
-                            Text(s.name).font(Theme.caption).lineLimit(1)
-                            HStack(spacing: 4) {
-                                Text(app.project(s.project)?.name ?? "—")
-                                Text("·"); Text(Fmt.ago(s.ts))
-                                if let agent = s.agentLabel { Label(agent, systemImage: "sparkles") }
-                                if let w = s.width, let h = s.height { Spacer(); Text("\(w)×\(h)") }
+                    let thumb = s.imageRequest(width: 480)
+                    VStack(alignment: .leading, spacing: 4) {
+                        AuthImage(path: thumb.path, query: thumb.query, contentMode: .fill) { open = s }
+                            .frame(height: 130).frame(maxWidth: .infinity).clipped().clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(compareA?.id == s.id ? Theme.accent : Theme.line, lineWidth: compareA?.id == s.id ? 2 : 1).allowsHitTesting(false))
+                        Button { open = s } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(s.name).font(Theme.caption).lineLimit(1)
+                                HStack(spacing: 4) {
+                                    Text(app.project(s.project)?.name ?? "—")
+                                    Text("·"); Text(Fmt.ago(s.ts))
+                                    if let agent = s.agentLabel { Label(agent, systemImage: "sparkles") }
+                                    if let w = s.width, let h = s.height { Spacer(); Text("\(w)×\(h)") }
+                                }
+                                .font(.system(size: 11.5)).foregroundStyle(Theme.textFaint)
                             }
-                            .font(.system(size: 11.5)).foregroundStyle(Theme.textFaint)
                         }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                     .contextMenu {
                         Button { if let a = compareA, a.id != s.id { compare = (a, s); compareA = nil } else { compareA = s } } label: {
                             Label(compareA == nil ? "Compare: pick as before" : "Compare with selected", systemImage: "square.split.2x1")
@@ -45,8 +48,8 @@ struct ScreenshotGallery: View {
         }
         .overlay { if shots.isEmpty { EmptyNote(icon: "photo.on.rectangle", text: "No screenshots yet", detail: "Images that agents capture or view, and new images in watched projects, appear here automatically.") } }
         .task(id: project) { await load() }
-        .onChange(of: app.eventTick) { _, _ in
-            if let e = app.liveEvents.last, e.kind == "screenshot.new", project == nil || e.project == project { Task { await load() } }
+        .onChange(of: app.liveEvents.last(where: { $0.kind == "screenshot.new" && (project == nil || $0.project == project) })?.stableId) { _, _ in
+            Task { await load() }
         }
         .refreshable { await load() }
         .sheet(item: $open) { s in ScreenshotViewer(initial: s, all: shots) }
@@ -55,19 +58,6 @@ struct ScreenshotGallery: View {
 
     func load() async {
         if let s = try? await app.client.get("/api/screenshots", ["project": project, "limit": "300"], as: [Screenshot].self) { shots = s }
-    }
-}
-
-struct ScreenshotDetail: View {
-    let shot: Screenshot
-    @Environment(AppModel.self) private var app
-    @State private var image: UIImage?
-    var body: some View {
-        ZStack {
-            Color(Theme.terminalBg)
-            if let image { ZoomableImage(image: image) } else { ProgressView() }
-        }
-        .task(id: shot.id) { image = await ImageCache.shared.image(client: app.client, path: "/api/screenshots/\(shot.id)/image", query: [:]) }
     }
 }
 
@@ -83,7 +73,8 @@ struct ScreenshotViewer: View {
     @State private var sendTo: String?
     @State private var status: String?
     @State private var image: UIImage?
-    @State private var loadFailed = false
+    @State private var imageFailure: String?
+    @State private var retry = 0
 
     var shot: Screenshot { current ?? initial }
     var index: Int { all.firstIndex(of: shot) ?? 0 }
@@ -110,8 +101,8 @@ struct ScreenshotViewer: View {
                         Image(uiImage: image).resizable().aspectRatio(contentMode: .fit)
                             .overlay(CanvasRepresentable(canvas: canvas))
                     } else { ZoomableImage(image: image) }
-                } else if loadFailed {
-                    Text("Image unavailable").foregroundStyle(.white)
+                } else if let imageFailure {
+                    ImageFailureView(message: imageFailure) { retry += 1 }
                 } else { ProgressView() }
             }
             HStack(spacing: 8) {
@@ -129,14 +120,18 @@ struct ScreenshotViewer: View {
             if let status { Text(status).font(Theme.caption).foregroundStyle(Theme.textDim).padding(.bottom, 6) }
         }
         .background(Theme.bg)
-        .task(id: shot.id) {
+        .task(id: "\(shot.id)-\(shot.version ?? "")-\(retry)") {
             image = nil
-            loadFailed = false
+            imageFailure = nil
             canvas.drawing = PKDrawing()
-            let loaded = await ImageCache.shared.image(client: app.client, path: "/api/screenshots/\(shot.id)/image", query: [:])
-            guard !Task.isCancelled else { return }
-            image = loaded
-            loadFailed = loaded == nil
+            do {
+                let loaded = try await ImageCache.shared.load(client: app.client, request: shot.imageRequest(), retry: retry > 0)
+                guard !Task.isCancelled else { return }
+                image = loaded
+            } catch {
+                guard !Task.isCancelled else { return }
+                imageFailure = ImageLoadError.message(error)
+            }
         }
     }
 
@@ -203,18 +198,22 @@ struct CompareView: View {
             GeometryReader { g in
                 if mode == "side" {
                     HStack(spacing: 2) {
-                        AuthImage(path: "/api/screenshots/\(a.id)/image").frame(maxWidth: .infinity)
-                        AuthImage(path: "/api/screenshots/\(b.id)/image").frame(maxWidth: .infinity)
+                        AuthImage(path: a.imageRequest().path, query: a.imageRequest().query).frame(maxWidth: .infinity)
+                        AuthImage(path: b.imageRequest().path, query: b.imageRequest().query).frame(maxWidth: .infinity)
                     }
                 } else {
-                    ZStack(alignment: .leading) {
-                        AuthImage(path: "/api/screenshots/\(b.id)/image")
-                        AuthImage(path: "/api/screenshots/\(a.id)/image")
-                            .mask(alignment: .leading) { Rectangle().frame(width: g.size.width * split) }
-                        Rectangle().fill(Theme.accent).frame(width: 2).offset(x: g.size.width * split - 1)
+                    RemoteImageContent(request: b.imageRequest()) { after in
+                        RemoteImageContent(request: a.imageRequest()) { before in
+                            ZStack(alignment: .leading) {
+                                Image(uiImage: after).resizable().scaledToFit()
+                                Image(uiImage: before).resizable().scaledToFit()
+                                    .mask(alignment: .leading) { Rectangle().frame(width: g.size.width * split) }
+                                Rectangle().fill(Theme.accent).frame(width: 2).offset(x: g.size.width * split - 1)
+                            }
+                            .contentShape(Rectangle())
+                            .gesture(DragGesture(minimumDistance: 0).onChanged { v in split = min(1, max(0, v.location.x / g.size.width)) })
+                        }
                     }
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { v in split = min(1, max(0, v.location.x / g.size.width)) })
                 }
             }
             .background(Color(Theme.terminalBg))

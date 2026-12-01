@@ -167,6 +167,25 @@ test("relay: the owner reaches the companion's API; the companion sees a relay d
   assert.ok(log.body.some((e) => e.action === "relay.action" && e.detail.method === "PUT"));
 });
 
+test("relay: authenticated image downloads preserve bytes and range metadata", async () => {
+  const original = fs.readFileSync(new URL("../../ios/MusaControl/Resources/Fixtures/shot-0.jpg", import.meta.url));
+  const file = path.join(tmp, "relay image.jpg");
+  fs.writeFileSync(file, original);
+  const event = aliceCompanion.events.emit({ kind: "agent.image", title: "Relay image", detail: { path: file } });
+  const url = `${CLOUD}/m/${aliceMachine}/api/images/events/${event.id}`;
+  const headers = { Authorization: `Bearer ${accounts.alice.token}` };
+  const full = await fetch(url, { headers });
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get("content-length"), String(original.length));
+  assert.deepEqual(Buffer.from(await full.arrayBuffer()), original);
+  fs.unlinkSync(file);
+  const range = await fetch(url, { headers: { ...headers, Range: "bytes=0-63" } });
+  assert.equal(range.status, 206);
+  assert.equal(range.headers.get("content-range"), `bytes 0-63/${original.length}`);
+  assert.equal(range.headers.get("content-length"), "64");
+  assert.deepEqual(Buffer.from(await range.arrayBuffer()), original.subarray(0, 64));
+});
+
 test("isolation: another account can't see, use, rename or remove Alice's machine", async () => {
   const bob = accounts.bob.token;
   assert.deepEqual((await call("GET", "/v1/machines", null, { tok: bob })).body, []);

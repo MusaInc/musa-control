@@ -28,7 +28,7 @@ const normCode = (c) => String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 // service, hop-by-hop, and anything that could impersonate the relay).
 const DROP_REQ = new Set(["authorization", "cookie", "host", "connection", "keep-alive", "upgrade", "proxy-connection", "te", "trailer", "transfer-encoding", "content-length",
   "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol"]);
-const DROP_RES = new Set(["connection", "keep-alive", "transfer-encoding", "content-length", "set-cookie"]);
+const DROP_RES = new Set(["connection", "keep-alive", "transfer-encoding", "set-cookie"]);
 const cleanReq = (h) => Object.fromEntries(Object.entries(h).filter(([k]) => !DROP_REQ.has(k) && !k.startsWith("x-mc-")));
 const cleanRes = (h) => Object.fromEntries(Object.entries(h || {}).filter(([k]) => !DROP_RES.has(k.toLowerCase())));
 
@@ -188,10 +188,22 @@ export function createMachines(cfg, db, accounts, push) {
     const id = c.next++ >>> 0;
     const pathQs = "/" + rest;
     let answered = false;
+    let paused = false;
     const timer = setTimeout(() => { if (!answered) s.fail("The machine didn't answer in time."); }, 60_000);
     const s = {
       onRes(m) { answered = true; clearTimeout(timer); res.writeHead(m.status, { ...cleanRes(m.headers), "X-Content-Type-Options": "nosniff" }); },
-      onData(kind, payload) { if (kind === FRAME.BODY && !res.writableEnded) { if (!res.headersSent) res.writeHead(200); res.write(payload); } },
+      onData(kind, payload) {
+        if (kind !== FRAME.BODY || res.writableEnded || res.destroyed) return;
+        if (!res.headersSent) res.writeHead(200);
+        if (!res.write(payload) && !paused && res.writableLength > 512 * 1024) {
+          paused = true;
+          if (c.ws.readyState === 1) c.ws.send(JSON.stringify({ t: "pause", id }));
+          res.once("drain", () => {
+            paused = false;
+            if (c.streams.has(id) && c.ws.readyState === 1) c.ws.send(JSON.stringify({ t: "resume", id }));
+          });
+        }
+      },
       onEnd() { clearTimeout(timer); if (!res.headersSent) res.writeHead(204); res.end(); },
       fail(msg) { clearTimeout(timer); c.streams.delete(id); if (!res.headersSent) { res.writeHead(502, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: msg })); } else res.destroy(); },
     };

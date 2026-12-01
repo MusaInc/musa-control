@@ -14,6 +14,7 @@ struct LiveTerminalStageView: View {
     @State private var tmuxScreenTail: String = ""
     @State private var copiedNotice = false
     @State private var cursorVisible = true
+    @State private var terminalImage: InspectionImage?
 
     private var activeEntry: LiveTerminalEntry? {
         if let id = engine.activeTerminalEntryId, let found = engine.terminalEntries.first(where: { $0.id == id }) {
@@ -67,6 +68,9 @@ struct LiveTerminalStageView: View {
                 try? await Task.sleep(nanoseconds: 530_000_000)
                 cursorVisible.toggle()
             }
+        }
+        .sheet(item: $terminalImage) { image in
+            FullScreenInspector(item: .images([image], initial: 0))
         }
         .onDisappear {
             typingTask?.cancel()
@@ -242,6 +246,19 @@ struct LiveTerminalStageView: View {
                             .padding(.top, 4)
                         }
 
+                        if let command = entry.imageCommand {
+                            ForEach(engine.sessionImages.filter { $0.imageCommand == command }) { item in
+                                if let request = item.request {
+                                    let thumb = ImageRequest(path: request.path, query: request.query.merging(["w": "960"]) { _, width in width })
+                                    AuthImage(path: thumb.path, query: thumb.query) {
+                                        terminalImage = InspectionImage(id: item.id, title: item.title, subtitle: Fmt.time(item.ts), apiPath: request.path, query: request.query)
+                                    }
+                                    .frame(maxWidth: 540, maxHeight: 340, alignment: .leading)
+                                    .accessibilityLabel("Inspect \(item.title)")
+                                }
+                            }
+                        }
+
                         Color.clear.frame(height: 1).id("term-bottom")
                     }
                     .padding(14)
@@ -331,7 +348,7 @@ struct LiveTerminalStageView: View {
               app.agent(sid)?.tmux != nil else { return }
         while !Task.isCancelled && entry.isRunning {
             if let cap = try? await app.client.get("/api/agents/\(sid.pathSegment)/screen", ["ansi": "0", "lines": "160"], as: ScreenCapture.self) {
-                tmuxScreenTail = cap.text
+                tmuxScreenTail = cap.text ?? ""
             }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
         }

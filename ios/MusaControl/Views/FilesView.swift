@@ -649,8 +649,8 @@ struct FileViewerPanel: View {
     @ViewBuilder func bodyView(_ path: String) -> some View {
         let ext = (path as NSString).pathExtension.lowercased()
         if let c = content, c.binary || c.tooLarge == true {
-            if ["png", "jpg", "jpeg", "gif", "webp"].contains(ext) {
-                AuthImage(path: "/api/projects/\(projectId)/raw", query: ["path": path]).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(Theme.terminalBg))
+            if ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "avif"].contains(ext) {
+                AuthImage(path: "/api/projects/\(projectId.pathSegment)/raw", query: ["path": path, "v": String(c.mtime)]).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(Theme.terminalBg))
             } else if ["mp4", "mov", "m4v", "webm"].contains(ext) {
                 VideoPlayerView(url: app.client.url("/api/projects/\(projectId)/raw", ["path": path]), token: app.client.token)
             } else if ext == "pdf" {

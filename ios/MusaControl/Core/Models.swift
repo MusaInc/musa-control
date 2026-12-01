@@ -266,6 +266,11 @@ struct Screenshot: Codable, Identifiable, Hashable {
     let bytes: Double?
     let source: String
     let note: String?
+    var version: String? = nil
+
+    func imageRequest(width: Int? = nil) -> ImageRequest {
+        ImageRequest(path: "/api/screenshots/\(id)/image", query: ["v": version, "w": width.map(String.init)])
+    }
     var name: String { (path as NSString).lastPathComponent }
     var agentLabel: String? {
         switch session?.split(separator: ":").first {

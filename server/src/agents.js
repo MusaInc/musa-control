@@ -17,6 +17,7 @@ import crypto from "node:crypto";
 import { processTable, cwdOf } from "./platform.js";
 import * as tmux from "./tmux.js";
 import { parseAgyPrompt, parsePrompt, keysFor } from "./prompts.js";
+import { localImagePath, resolveImagePath } from "./image-paths.js";
 import { parseClaudeLine, parseCodexLine, parseGeminiLine } from "./transcripts.js";
 import { run } from "./exec.js";
 const BIN_DIR = new URL("../bin", import.meta.url).pathname; // musa-preview
@@ -139,19 +140,38 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     if (f.size < rec.offset) rec.offset = 0;
     if (f.size === rec.offset) { const s = rec.key && sessions.get(rec.key); if (s) s.lastActivity = Math.max(s.lastActivity, f.mtime); return; }
     const fh = await fsp.open(f.file, "r");
-    let chunk;
+    const chunks = [];
+    let scanned = rec.offset;
+    let length = 0;
     try {
-      const len = Math.min(f.size - rec.offset, 8 * 1024 * 1024);
-      chunk = Buffer.alloc(len);
-      await fh.read(chunk, 0, len, rec.offset);
+      // A Claude tool result can contain several MB of inline image data.
+      // Keep reading until a complete record is available so it cannot block
+      // all later events in the transcript.
+      do {
+        const size = Math.min(f.size - scanned, 8 * 1024 * 1024);
+        const buf = Buffer.allocUnsafe(size);
+        const { bytesRead } = await fh.read(buf, 0, size, scanned);
+        if (!bytesRead) break;
+        const chunk = buf.subarray(0, bytesRead);
+        scanned += bytesRead;
+        length += bytesRead;
+        if (length <= 64 * 1024 * 1024) chunks.push(chunk);
+        if (chunk.includes(10)) {
+          if (length > 64 * 1024 * 1024) {
+            rec.offset = scanned - bytesRead + chunk.indexOf(10) + 1;
+            rec.aligned = true;
+            return;
+          }
+          break;
+        }
+      } while (scanned < f.size);
     } finally { await fh.close(); }
-    let text = chunk.toString("utf8");
-    const lastNl = text.lastIndexOf("\n");
+    const chunk = Buffer.concat(chunks);
+    const lastNl = chunk.lastIndexOf(10);
     if (lastNl < 0) return;
-    const consumed = Buffer.byteLength(text.slice(0, lastNl + 1));
-    let lines = text.slice(0, lastNl + 1).split("\n");
-    if (rec.offset > 0 && !rec.aligned) { lines = lines.slice(1); rec.aligned = true; } // drop the partial first line
-    rec.offset += consumed;
+    let lines = chunk.subarray(0, lastNl + 1).toString("utf8").split("\n");
+    if (rec.offset > 0 && !rec.aligned) lines = lines.slice(1);
+    rec.offset += lastNl + 1;
     rec.aligned = true;
     const parse = PARSERS[f.agent];
     const firstRead = !rec.primed;
@@ -184,6 +204,14 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   }
 
   function record(s, ev, { quiet }) {
+    if (ev.kind === "agent.image") {
+      const { candidate, ...detail } = ev.detail;
+      const cwd = detail.cwd || s.cwd;
+      const full = resolveImagePath(detail.path, cwd, cfg.home);
+      if (candidate && (!full || !fs.existsSync(full))) return;
+      ev = { ...ev, detail: { ...detail, ...(cwd ? { cwd } : {}), ...(full ? { path: full } : {}) },
+        follow: full ? { view: "screenshot", path: full } : ev.follow };
+    }
     // Resolve the project of the thing touched (edits outside the session cwd).
     const p = ev.detail?.path ? projects.forPath(ev.detail.path) : ev.detail?.cwd ? projects.forPath(ev.detail.cwd) : null;
     // Sessions started from ~ belong to the project they actually work in:
@@ -201,15 +229,16 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     }
     if (ev.kind.startsWith("agent.command") || ev.kind === "agent.test") s.counts.commands++;
     if (ev.kind === "agent.error" || ev.kind === "agent.command_failed") s.counts.errors++;
-    if (ev.kind === "agent.image") { s.counts.images++; screenshots?.consider(ev.detail.path, { project, session: s.key, source: "agent" }).catch(() => {}); }
+    if (ev.kind === "agent.image") s.counts.images++;
     s.lastEvent = { kind: ev.kind, title: ev.title, ts: ev.ts, follow: ev.follow || null };
     const long = ev.kind === "agent.done" && (ev.detail?.durationMs ?? 60_000) >= 30_000;
-    events.emit({
+    const recorded = events.emit({
       kind: ev.kind, project, session: s.key, ts: ev.ts, title: ev.title,
       detail: { ...ev.detail, agent: s.agent, follow: ev.follow || null, sessionTitle: s.title },
       persist: ev.persist !== false, dedupe: `${s.key}:${ev.key}`,
       notify: !quiet && (ev.kind === "agent.error" || ev.kind === "agent.command_failed" && s.antigravity || long),
     });
+    if (ev.kind === "agent.image" && recorded?.id) screenshots?.forEvent(recorded.id).catch(() => {});
   }
 
   async function pollAgy() {
@@ -557,7 +586,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
           try { db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), id); } catch {}
         },
       });
-      const started = await runner.start(prompt, attachments);
+      const started = await runner.start();
       sessionObj.pid = started.pid;
       sessionObj.sessionId = started.sessionId;
       sessionObj.key = started.key;
@@ -567,6 +596,14 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       db.raw.prepare("INSERT INTO managed_agents(id,agent,project,cwd,tmux,session_id,created_at,title) VALUES(?,?,?,?,?,?,?,?)")
         .run(id, agent, p.id, p.path, `structured:${id}`, sessionObj.sessionId, Date.now(), prompt.slice(0, 200) || null);
       events.emit({ kind: "agent.started", project: p.id, session: sessionObj.key, title: `Started ${agentName(agent)} in ${p.name}${resume ? " (resumed)" : ""}`, detail: { runtime: "structured", prompt: prompt.slice(0, 2000), mode, model, effort } });
+      // Route the first turn using the provider-assigned session ID, including
+      // image attachments and tool output emitted before the initial RPC returns.
+      if (prompt || attachments?.length) {
+        const firstTurn = runner.send(prompt, attachments);
+        if (agent === "gemini") {
+          firstTurn.catch((err) => record(sessionObj, { kind: "agent.error", key: `launch-error:${id}`, title: err.message, detail: {} }, { quiet: false }));
+        } else await firstTurn;
+      }
       watcher?.activate(p.id).catch(() => {});
       return { id, tmux: null, sessionKey: sessionObj.key, runtime: "structured" };
     }
@@ -637,10 +674,8 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     for (const att of attachments || []) {
       if (!att?.path) continue;
       extra.push(`Attached file: ${att.path}`);
-      if (/\.(png|jpe?g|webp|gif)$/i.test(att.path)) {
-        screenshots?.consider(att.path, { project: s.project, session: s.key, source: "user" }).catch(() => {});
-        events.emit({ kind: "agent.image", project: s.project, session: s.key, title: path.basename(att.path), detail: { path: att.path, source: "user" } });
-      }
+      if (localImagePath(att.path)) record(s, { kind: "agent.image", key: `attachment:${crypto.randomUUID()}`,
+        ts: Date.now(), title: path.basename(att.path), detail: { path: att.path, source: "user" } }, { quiet: true });
     }
     const body = [String(text || "").trim(), ...extra].filter(Boolean).join("\n\n");
     await tmux.sendText(s.tmux.target, body);

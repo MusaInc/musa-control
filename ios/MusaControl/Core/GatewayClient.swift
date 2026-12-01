@@ -31,6 +31,7 @@ final class GatewayClient: @unchecked Sendable {
     private(set) var token: String?
     let transport: GatewayTransport
     let session: URLSession
+    private let imageSession: URLSession?
 
     init(base: URL, token: String?, transport: GatewayTransport? = nil) {
         self.base = base
@@ -41,6 +42,16 @@ final class GatewayClient: @unchecked Sendable {
         cfg.httpAdditionalHeaders = ["User-Agent": "MusaControl-\(Device.name)/\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0")"]
         self.session = URLSession(configuration: cfg)
         self.transport = transport ?? URLSessionTransport(session: session)
+        if transport == nil {
+            let images = URLSessionConfiguration.ephemeral
+            images.timeoutIntervalForResource = 65
+            images.timeoutIntervalForRequest = 25
+            images.waitsForConnectivity = false
+            images.urlCache = nil
+            self.imageSession = URLSession(configuration: images)
+        } else {
+            self.imageSession = nil
+        }
     }
 
     func setToken(_ t: String?) { token = t }
@@ -51,7 +62,10 @@ final class GatewayClient: @unchecked Sendable {
         while root.hasSuffix("/") { root.removeLast() }
         var c = URLComponents(string: root + (path.hasPrefix("/") ? path : "/" + path)) ?? URLComponents(url: base, resolvingAgainstBaseURL: false)!
         let items = query.compactMap { k, v in v.map { URLQueryItem(name: k, value: $0) } }
-        if !items.isEmpty { c.queryItems = items.sorted { $0.name < $1.name } }
+        if !items.isEmpty {
+            c.queryItems = items.sorted { $0.name < $1.name }
+            c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         return c.url!
     }
 
@@ -92,6 +106,31 @@ final class GatewayClient: @unchecked Sendable {
 
     func data(_ path: String, _ query: [String: String?] = [:]) async throws -> Data {
         try await raw(request("GET", path, query: query, timeout: 120))
+    }
+
+    func downloadImage(_ image: ImageRequest, reload: Bool) async throws -> URL {
+        var req = request("GET", image.path, query: image.query, timeout: 25)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        if reload { req.setValue("no-cache", forHTTPHeaderField: "Cache-Control") }
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        if let imageSession {
+            let (file, response) = try await imageSession.download(for: req)
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            guard http.statusCode == 200 else {
+                let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let body = size < 16_384 ? try? Data(contentsOf: file) : nil
+                let json = body.flatMap { try? JSONDecoder().decode([String: JSONValue].self, from: $0) }
+                throw GatewayError(status: http.statusCode,
+                                   message: json?["error"]?.string ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
+                                   body: body)
+            }
+            try FileManager.default.moveItem(at: file, to: destination)
+        } else {
+            let bytes = try await raw(req)
+            try bytes.write(to: destination, options: .atomic)
+        }
+        return destination
     }
 
     var host: String { base.host ?? "musastudios.co.uk" }

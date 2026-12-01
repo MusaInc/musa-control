@@ -416,151 +416,100 @@ struct CodeBlockView: View {
 
 // MARK: - Inline images, renders & contact sheets
 
-/// Resolves an image event (screenshot.new or agent.image) to an authenticated
-/// thumbnail + full-res gateway path.
-private struct ResolvedImage: Hashable {
-    let thumbPath: String
-    let thumbQuery: [String: String?]
-    let fullPath: String
-    let fullQuery: [String: String?]
-    let name: String
-}
-
-@MainActor
-private func resolveImageSource(event: TimelineEvent, app: AppModel) async -> ResolvedImage? {
-    let rawPath = event.detail?["path"]?.string
-    let name = (rawPath as NSString?)?.lastPathComponent ?? event.title
-    if let id = event.detail?["id"]?.number {
-        let i = Int(id)
-        return ResolvedImage(thumbPath: "/api/screenshots/\(i)/image", thumbQuery: ["w": "960"], fullPath: "/api/screenshots/\(i)/image", fullQuery: [:], name: name)
-    }
-    if let path = rawPath, let loc = app.locate(path) {
-        return ResolvedImage(thumbPath: "/api/projects/\(loc.project.id)/thumb", thumbQuery: ["path": loc.rel, "w": "960"], fullPath: "/api/projects/\(loc.project.id)/raw", fullQuery: ["path": loc.rel], name: name)
-    }
-    if let path = rawPath {
-        for _ in 0..<4 {
-            if let list = try? await app.client.get("/api/screenshots", ["session": event.session, "limit": "100"], as: [Screenshot].self),
-               let s = list.first(where: { $0.path == path || $0.path.hasSuffix("/" + name) }) {
-                return ResolvedImage(thumbPath: "/api/screenshots/\(s.id)/image", thumbQuery: ["w": "960"], fullPath: "/api/screenshots/\(s.id)/image", fullQuery: [:], name: name)
-            }
-            try? await Task.sleep(nanoseconds: 600_000_000)
-        }
-    }
-    return nil
-}
-
-/// Single inline image / render / screenshot at natural aspect ratio; tap for full-screen zoom.
+/// Single inline image / render / screenshot at natural aspect ratio.
 struct InlineImageCard: View {
     let event: TimelineEvent
     let inspect: (InspectionItem) -> Void
-    @Environment(AppModel.self) private var app
-    @State private var resolved: ResolvedImage?
-    @State private var missing = false
 
     var body: some View {
+        let name = event.imageName
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "photo").font(.system(size: 12)).foregroundStyle(Theme.purple).frame(width: 18)
-                Text(resolved?.name ?? event.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.middle)
+                Text(name).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 Text(Fmt.time(event.ts)).font(.system(size: 11.5)).foregroundStyle(Theme.textFaint)
             }
             Group {
-                if let r = resolved {
-                    Button {
-                        let img = InspectionImage(id: event.stableId, title: r.name, subtitle: Fmt.time(event.ts), apiPath: r.fullPath, query: r.fullQuery)
-                        inspect(.images([img], initial: 0))
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            AuthImage(path: r.thumbPath, query: r.thumbQuery, contentMode: .fit)
-                                .frame(maxWidth: 540, maxHeight: 340, alignment: .leading)
-                                .clipShape(RoundedRectangle(cornerRadius: 11))
-                                .overlay(RoundedRectangle(cornerRadius: 11).stroke(Theme.line))
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(6)
-                                .background(.black.opacity(0.48), in: Circle())
-                                .padding(8)
-                        }
+                if let thumb = event.imageRequest(width: 960), let full = event.inspectionImage {
+                    AuthImage(path: thumb.path, query: thumb.query) {
+                        inspect(.images([full], initial: 0))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text("Inspect \(r.name) full screen"))
-                } else if missing {
-                    HStack(spacing: 6) {
-                        Image(systemName: "photo.badge.exclamationmark").foregroundStyle(Theme.textFaint)
-                        Text((event.detail?["path"]?.string as NSString?)?.lastPathComponent ?? event.title).font(Theme.monoSmall).foregroundStyle(Theme.textFaint)
+                    .frame(maxWidth: 540, maxHeight: 340, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
+                    .overlay(RoundedRectangle(cornerRadius: 11).stroke(Theme.line).allowsHitTesting(false))
+                    .overlay(alignment: .topTrailing) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(6)
+                            .background(.black.opacity(0.48), in: Circle())
+                            .padding(8)
+                            .allowsHitTesting(false)
                     }
-                    .padding(10)
-                    .background(Theme.raised, in: RoundedRectangle(cornerRadius: 9))
+                    .accessibilityLabel(Text("Inspect \(name) full screen"))
                 } else {
-                    RoundedRectangle(cornerRadius: 11).fill(Theme.raised).frame(width: 260, height: 150)
-                        .overlay(ProgressView().controlSize(.small))
+                    ImageFailureView(message: "This event has no recorded image.")
                 }
             }
             .padding(.leading, 26)
         }
         .padding(.vertical, 6)
-        .task(id: event.stableId) {
-            if let r = await resolveImageSource(event: event, app: app) { resolved = r } else { missing = true }
-        }
     }
 }
 
-/// Consecutive images / renders / contact sheets displayed as a clean inline grid.
+/// Consecutive images / renders / contact sheets displayed inline.
 struct InlineImageGallery: View {
     let events: [TimelineEvent]
     let inspect: (InspectionItem) -> Void
-    @Environment(AppModel.self) private var app
-    @State private var resolved: [String: ResolvedImage] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "photo.on.rectangle.angled").font(.system(size: 12)).foregroundStyle(Theme.purple).frame(width: 18)
-                Text("\(events.count) images").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.textDim)
+                Text("\(events.count) images").font(.system(size: 12.5)).foregroundStyle(Theme.textDim)
                 Spacer()
                 if let last = events.last { Text(Fmt.time(last.ts)).font(.system(size: 11.5)).foregroundStyle(Theme.textFaint) }
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 170, maximum: 260), spacing: 8)], alignment: .leading, spacing: 8) {
-                ForEach(Array(events.enumerated()), id: \.element.stableId) { idx, e in
-                    if let r = resolved[e.stableId] {
-                        Button {
-                            let all = events.compactMap { ev -> InspectionImage? in
-                                guard let res = resolved[ev.stableId] else { return nil }
-                                return InspectionImage(id: ev.stableId, title: res.name, subtitle: Fmt.time(ev.ts), apiPath: res.fullPath, query: res.fullQuery)
-                            }
-                            let targetIdx = all.firstIndex { $0.id == e.stableId } ?? 0
-                            if !all.isEmpty { inspect(.images(all, initial: targetIdx)) }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                AuthImage(path: r.thumbPath, query: r.thumbQuery, contentMode: .fill)
-                                    .frame(height: 132)
-                                    .frame(maxWidth: .infinity)
-                                    .clipped()
-                                    .clipShape(RoundedRectangle(cornerRadius: 9))
-                                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.line))
-                                Text(r.name).font(.system(size: 11.5)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.middle)
+                ForEach(events, id: \.stableId) { event in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Group {
+                            if let thumb = event.imageRequest(width: 960) {
+                                AuthImage(path: thumb.path, query: thumb.query, contentMode: .fill) {
+                                    let all = events.compactMap(\.inspectionImage)
+                                    if let selected = all.firstIndex(where: { $0.id == event.stableId }) {
+                                        inspect(.images(all, initial: selected))
+                                    }
+                                }
+                                .accessibilityLabel(Text("Inspect \(event.imageName) full screen"))
+                            } else {
+                                ImageFailureView(message: "This event has no recorded image.")
                             }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text("Inspect \(r.name) full screen"))
-                    } else {
-                        RoundedRectangle(cornerRadius: 9).fill(Theme.raised).frame(height: 132)
-                            .overlay(ProgressView().controlSize(.small))
+                        .frame(height: 132)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.line).allowsHitTesting(false))
+                        Text(event.imageName).font(.system(size: 11.5)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.middle)
                     }
                 }
             }
             .padding(.leading, 26)
         }
         .padding(.vertical, 6)
-        .task(id: events.map(\.stableId).joined(separator: ",")) {
-            for e in events where resolved[e.stableId] == nil {
-                if let r = await resolveImageSource(event: e, app: app) {
-                    resolved[e.stableId] = r
-                }
-            }
-        }
+    }
+}
+
+private extension TimelineEvent {
+    var imageName: String {
+        (detail?["path"]?.string as NSString?)?.lastPathComponent ?? title
+    }
+
+    var inspectionImage: InspectionImage? {
+        guard let request = imageRequest() else { return nil }
+        return InspectionImage(id: stableId, title: imageName, subtitle: Fmt.time(ts), apiPath: request.path, query: request.query)
     }
 }
 
@@ -951,17 +900,15 @@ struct VisualArtifactCard: View {
             }
             Group {
                 if item.kind == "image" {
-                    Button {
-                        let img = InspectionImage(id: event.stableId, title: item.name, subtitle: Fmt.time(event.ts),
-                                                  apiPath: "/api/visuals/\(project.pathSegment)/file", query: ["path": item.path])
-                        inspect(.images([img], initial: 0))
-                    } label: {
-                        AuthImage(path: "/api/visuals/\(project.pathSegment)/file", query: ["path": item.path], contentMode: .fit)
-                            .frame(maxWidth: 540, maxHeight: 340, alignment: .leading)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.line))
+                    let path = "/api/visuals/\(project.pathSegment)/file"
+                    let query: [String: String?] = ["path": item.path, "v": String(item.mtime)]
+                    AuthImage(path: path, query: query) {
+                        let image = InspectionImage(id: event.stableId, title: item.name, subtitle: Fmt.time(event.ts), apiPath: path, query: query)
+                        inspect(.images([image], initial: 0))
                     }
-                    .buttonStyle(.plain)
+                    .frame(maxWidth: 540, maxHeight: 340, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.line).allowsHitTesting(false))
                 } else {
                     VisualItemView(project: project, item: item)
                         .frame(height: 300)
@@ -1414,6 +1361,8 @@ struct FullScreenInspector: View {
     @State private var canvas = PKCanvasView()
     @State private var currentUIImage: UIImage?
     @State private var compareUIImage: UIImage?
+    @State private var compareFailure: String?
+    @State private var compareRetry = 0
     @State private var sendPrompt = ""
     @State private var sending = false
     @State private var sendFeedback: String?
@@ -1430,14 +1379,25 @@ struct FullScreenInspector: View {
         .onAppear {
             if case .images(_, let initial) = item { index = initial }
         }
-        .task(id: "\(item.id)-\(index)-\(comparing)") {
+        .task(id: "\(item.id)-\(index)-\(comparing)-\(compareRetry)") {
+            currentUIImage = nil
+            compareUIImage = nil
+            compareFailure = nil
             guard case .images(let imgs, _) = item, imgs.indices.contains(index) else { return }
             let cur = imgs[index]
-            currentUIImage = await ImageCache.shared.image(client: app.client, path: cur.apiPath, query: cur.query)
-            if comparing && imgs.count >= 2 {
-                let otherIdx = index > 0 ? index - 1 : 1
-                let other = imgs[otherIdx]
-                compareUIImage = await ImageCache.shared.image(client: app.client, path: other.apiPath, query: other.query)
+            do {
+                let current = try await ImageCache.shared.load(client: app.client, request: ImageRequest(path: cur.apiPath, query: cur.query), retry: compareRetry > 0)
+                guard !Task.isCancelled else { return }
+                currentUIImage = current
+                if comparing && imgs.count >= 2 {
+                    let other = imgs[index > 0 ? index - 1 : 1]
+                    let comparison = try await ImageCache.shared.load(client: app.client, request: ImageRequest(path: other.apiPath, query: other.query), retry: compareRetry > 0)
+                    guard !Task.isCancelled else { return }
+                    compareUIImage = comparison
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                compareFailure = ImageLoadError.message(error)
             }
         }
     }
@@ -1544,6 +1504,9 @@ struct FullScreenInspector: View {
                         compareSplit = min(max(v.location.x / max(geo.size.width, 1), 0.05), 0.95)
                     })
                 }
+            } else if comparing {
+                if let compareFailure { ImageFailureView(message: compareFailure) { compareRetry += 1 } }
+                else { ProgressView() }
             } else if annotating, let img = currentUIImage {
                 ZStack {
                     Image(uiImage: img).resizable().scaledToFit()
@@ -1655,15 +1618,10 @@ struct FullScreenInspector: View {
 struct FullImage: View {
     let path: String
     let query: [String: String?]
-    @Environment(AppModel.self) private var app
-    @State private var image: UIImage?
+
     var body: some View {
-        Group {
-            if let image { ZoomableImage(image: image) }
-            else { ProgressView().tint(.white) }
-        }
-        .task(id: path) {
-            image = await ImageCache.shared.image(client: app.client, path: path, query: query)
+        RemoteImageContent(request: ImageRequest(path: path, query: query)) { image in
+            ZoomableImage(image: image)
         }
     }
 }

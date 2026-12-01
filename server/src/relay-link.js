@@ -6,8 +6,8 @@
 // secret and the account id the service vouched for (auth.js accepts them
 // only when that account is this machine's owner).
 //
-// Wire format (shared with cloud/src/relay.js):
-//   text frames   JSON control: req / res / end / err / cancel / ws / ws-ok /
+// Wire format (shared with cloud/src/machines.js):
+//   text frames   JSON control: req / res / end / err / cancel / pause / resume / ws / ws-ok /
 //                 ws-fail / ws-close / hello / push
 //   binary frames [kind u8][stream id u32 BE][payload]
 //                 kind 1 = HTTP body chunk, 2 = WS binary message, 3 = WS text message
@@ -24,7 +24,11 @@ export function frame(kind, id, payload) {
 export function unframe(buf) { return { kind: buf.readUInt8(0), id: buf.readUInt32BE(1), payload: buf.subarray(5) }; }
 
 const HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer", "host", "content-length"]);
-const strip = (h) => Object.fromEntries(Object.entries(h || {}).filter(([k]) => !HOP.has(k.toLowerCase()) && !k.toLowerCase().startsWith("x-mc-relay") && !["x-mc-user", "x-mc-session", "x-mc-device-name", "x-mc-base"].includes(k.toLowerCase())));
+const strip = (h, response = false) => Object.fromEntries(Object.entries(h || {}).filter(([name]) => {
+  const key = name.toLowerCase();
+  return (response && key === "content-length" || !HOP.has(key)) && !key.startsWith("x-mc-relay") &&
+    !["x-mc-user", "x-mc-session", "x-mc-device-name", "x-mc-base"].includes(key);
+}));
 const HIGH_WATER = 4 * 1024 * 1024;
 
 export function createRelayLink(cfg, auth, { localPort, info, onState } = {}) {
@@ -72,6 +76,10 @@ export function createRelayLink(cfg, auth, { localPort, info, onState } = {}) {
 
   function onControl(m) {
     if (m.t === "req") return startRequest(m);
+    if (m.t === "pause" || m.t === "resume") {
+      streams.get(m.id)?.setResponsePaused?.(m.t === "pause");
+      return;
+    }
     if (m.t === "end") { const s = streams.get(m.id); s?.req?.end(); return; }
     if (m.t === "cancel") { const s = streams.get(m.id); s?.req?.destroy(); s?.res?.destroy(); s?.ws?.close(); streams.delete(m.id); return; }
     if (m.t === "ws") return startSocket(m);
@@ -90,14 +98,32 @@ export function createRelayLink(cfg, auth, { localPort, info, onState } = {}) {
   function startRequest(m) {
     if (!/^\/(api|vnc\.html|web|novnc|static)\b/.test(String(m.path || ""))) { send({ t: "res", id: m.id, status: 404, headers: { "content-type": "application/json" } }); sendBin(FRAME.BODY, m.id, Buffer.from('{"error":"Not found"}')); send({ t: "end", id: m.id }); return; }
     const req = http.request({ host: "127.0.0.1", port: localPort(), method: m.method, path: m.path, headers: trustedHeaders(m) }, (res) => {
-      const s = streams.get(m.id); if (s) s.res = res;
-      send({ t: "res", id: m.id, status: res.statusCode, headers: strip(res.headers) });
-      res.on("data", (c) => {
-        sendBin(FRAME.BODY, m.id, c);
-        if (ws && ws.bufferedAmount > HIGH_WATER) { res.pause(); const t = setInterval(() => { if (!ws || ws.readyState !== 1 || ws.bufferedAmount < HIGH_WATER / 4) { clearInterval(t); res.resume(); } }, 30); }
+      const s = streams.get(m.id);
+      if (!s) { res.destroy(); return; }
+      s.res = res;
+      let pausedByClient = false;
+      let waitingForSocket = null;
+      s.setResponsePaused = (paused) => {
+        pausedByClient = paused;
+        if (paused) res.pause();
+        else if (!waitingForSocket) res.resume();
+      };
+      send({ t: "res", id: m.id, status: res.statusCode, headers: strip(res.headers, true) });
+      res.on("data", (chunk) => {
+        sendBin(FRAME.BODY, m.id, chunk);
+        if (!waitingForSocket && ws && ws.bufferedAmount > HIGH_WATER) {
+          res.pause();
+          waitingForSocket = setInterval(() => {
+            if (ws?.readyState === 1 && ws.bufferedAmount >= HIGH_WATER / 4) return;
+            clearInterval(waitingForSocket);
+            waitingForSocket = null;
+            if (!pausedByClient) res.resume();
+          }, 30);
+        }
       });
       res.on("end", () => { send({ t: "end", id: m.id }); streams.delete(m.id); });
       res.on("error", () => { send({ t: "err", id: m.id, message: "local response failed" }); streams.delete(m.id); });
+      res.on("close", () => clearInterval(waitingForSocket));
     });
     req.on("error", (e) => { send({ t: "err", id: m.id, message: e.message }); streams.delete(m.id); });
     streams.set(m.id, { req });

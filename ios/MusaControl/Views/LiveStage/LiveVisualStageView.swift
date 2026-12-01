@@ -10,6 +10,8 @@ struct LiveVisualStageView: View {
     let action: LiveAction?
 
     @State private var loadedImages: [String: UIImage] = [:]
+    @State private var failures: [String: String] = [:]
+    @State private var retries: [String: Int] = [:]
     @State private var compareMode = false
     @State private var compareSplit: CGFloat = 0.5
     @State private var savedToast = false
@@ -172,13 +174,18 @@ struct LiveVisualStageView: View {
                         ZStack {
                             if let img = loadedImages[item.id] {
                                 ZoomableImage(image: img)
+                            } else if let failure = failures[item.id] {
+                                ImageFailureView(message: failure) {
+                                    failures[item.id] = nil
+                                    retries[item.id, default: 0] += 1
+                                }
                             } else {
                                 ProgressView()
                             }
                         }
                         .tag(item.id)
-                        .task(id: item.id) {
-                            await ensureLoaded(item)
+                        .task(id: "\(item.id)-\(activeImageItem?.id == item.id)-\(retries[item.id, default: 0])") {
+                            if activeImageItem?.id == item.id { await ensureLoaded(item) }
                         }
                     }
                 }
@@ -205,10 +212,12 @@ struct LiveVisualStageView: View {
                         }
                     } label: {
                         ZStack {
-                            if let img = loadedImages[item.id] {
-                                Image(uiImage: img)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fill)
+                            if let request = previewRequest(item) {
+                                RemoteImageContent(request: request, showsRetry: false) { image in
+                                    Image(uiImage: image).resizable().scaledToFill()
+                                }
+                            } else if let img = loadedImages[item.id] {
+                                Image(uiImage: img).resizable().scaledToFill()
                             } else {
                                 Color.gray.opacity(0.2)
                                 Image(systemName: "photo").foregroundStyle(Theme.textFaint)
@@ -222,9 +231,6 @@ struct LiveVisualStageView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .task(id: item.id) {
-                        await ensureLoaded(item)
-                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -236,34 +242,35 @@ struct LiveVisualStageView: View {
 
     // MARK: - Image Loading
 
+    private func previewRequest(_ item: LiveImageItem) -> ImageRequest? {
+        guard var request = item.request else { return nil }
+        request.query["w"] = "160"
+        return request
+    }
+
     private func ensureLoaded(_ item: LiveImageItem) async {
-        if loadedImages[item.id] != nil { return }
-        if let sid = item.screenshotId {
-            if let img = await ImageCache.shared.image(client: app.client, path: "/api/screenshots/\(sid)/image", query: [:]) {
-                loadedImages[item.id] = img
-                return
-            }
+        if loadedImages[item.id] != nil || failures[item.id] != nil { return }
+        let request: ImageRequest
+        if let source = item.request {
+            request = source
+        } else if item.via == "visual", let pid = item.projectId, let path = item.path {
+            request = ImageRequest(path: "/api/visuals/\(pid.pathSegment)/file", query: ["path": path, "v": String(item.ts)])
+        } else {
+            failures[item.id] = "This event has no recorded image."
+            return
         }
-        if let path = item.path {
-            if item.via == "visual", let pid = item.projectId {
-                if let img = await ImageCache.shared.image(client: app.client, path: "/api/visuals/\(pid)/file", query: ["path": path]) {
-                    loadedImages[item.id] = img
-                    return
-                }
-            }
-            if let loc = app.locate(path) {
-                if let img = await ImageCache.shared.image(client: app.client, path: "/api/projects/\(loc.project)/raw", query: ["path": loc.rel]) {
-                    loadedImages[item.id] = img
-                    return
-                }
-            }
-            if let pid = item.projectId {
-                let rel = (app.project(pid)?.path).flatMap { path.hasPrefix($0 + "/") ? String(path.dropFirst($0.count + 1)) : nil } ?? path
-                if let img = await ImageCache.shared.image(client: app.client, path: "/api/projects/\(pid)/raw", query: ["path": rel]) {
-                    loadedImages[item.id] = img
-                    return
-                }
-            }
+
+        do {
+            let image = try await ImageCache.shared.load(client: app.client, request: request, retry: retries[item.id, default: 0] > 0)
+            guard !Task.isCancelled else { return }
+            // Only keep full-size images needed for the current comparison.
+            let keep = Set([activeImageItem?.id, previousImageItem?.id, item.id].compactMap { $0 })
+            loadedImages = loadedImages.filter { keep.contains($0.key) }
+            loadedImages[item.id] = image
+            failures[item.id] = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            failures[item.id] = ImageLoadError.message(error)
         }
     }
 }

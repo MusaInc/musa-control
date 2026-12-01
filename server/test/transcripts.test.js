@@ -43,3 +43,39 @@ test("transcripts: Codex and Gemini commands extract generated render/chart imag
   assert.equal(geminiEvs[1].detail.path, "/tmp/preview.webp");
   assert.equal(geminiEvs[2].detail.path, "/home/abdul/proj/main.py");
 });
+
+test("images preserve shell working directories, hidden paths, spaces and provider tool paths", () => {
+  const state = {};
+  const tool = { type: "tool_use", id: "c1", name: "Bash", input: { command: "cd ~/.cache/ws-final && render --out './contact sheet.png'" } };
+  parseClaudeLine(JSON.stringify({ type: "assistant", cwd: "/workspace/Game", message: { content: [tool] } }), state);
+  const claude = parseClaudeLine(JSON.stringify({ type: "user", message: {
+    content: [{ type: "tool_result", tool_use_id: "c1", content: "Rendered './contact sheet.png' and /opt/game/render.webp" }],
+  } }), state).filter((event) => event.kind === "agent.image");
+  assert.deepEqual(claude.map((event) => event.detail.path), ["./contact sheet.png", "/opt/game/render.webp"]);
+  assert.match(claude[0].detail.cwd, /\/\.cache\/ws-final$/);
+  assert.equal(claude[0].detail.commandRef, "c1");
+
+  const printed = parseGeminiLine(JSON.stringify({
+    id: "g-print", type: "gemini", toolCalls: [{ id: "p", name: "run_shell_command", args: { command: "render" },
+      status: "success", resultDisplay: "Saved image to /tmp/scene/contact sheet.jpg" }],
+  }), {});
+  assert.equal(printed.find((event) => event.kind === "agent.image").detail.path, "/tmp/scene/contact sheet.jpg");
+
+  const codexState = {};
+  parseCodexLine(JSON.stringify({ type: "session_meta", payload: { cwd: "/workspace/Game" } }), codexState);
+  const [codex] = parseCodexLine(JSON.stringify({ type: "response_item", payload: {
+    type: "function_call", name: "view_image", call_id: "v1", arguments: JSON.stringify({ path: "file:///tmp/first%20frame.png" }),
+  } }), codexState);
+  assert.equal(codex.detail.path, "/tmp/first frame.png");
+  assert.equal(codex.detail.cwd, "/workspace/Game");
+
+  const gemini = parseGeminiLine(JSON.stringify({
+    id: "g1", type: "gemini", toolCalls: [
+      { id: "1", name: "read_file", args: { absolute_path: "~/.cache/ws-final/jt.jpg" }, status: "success" },
+      { id: "2", name: "run_shell_command", args: { command: "render", dir_path: "out" }, status: "success",
+        result: [{ functionResponse: { response: { output: "Saved: .hidden/a.avif" } } }] },
+    ],
+  }), { cwd: "/workspace/Game" }).filter((event) => event.kind === "agent.image");
+  assert.deepEqual(gemini.map((event) => event.detail.path), ["~/.cache/ws-final/jt.jpg", ".hidden/a.avif"]);
+  assert.equal(gemini[1].detail.cwd, "/workspace/Game/out");
+});

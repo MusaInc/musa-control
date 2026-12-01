@@ -137,6 +137,7 @@ struct LiveTerminalEntry: Identifiable, Equatable {
     let isGit: Bool
     var ok: Bool?
     var exitCode: Int?
+    var imageCommand: String? = nil
     let startedAt: Double
     var origin: PlaybackOrigin
 }
@@ -148,6 +149,8 @@ struct LiveImageItem: Identifiable, Equatable {
     let screenshotId: Int?
     let title: String
     let ts: Double
+    var request: ImageRequest? = nil
+    var imageCommand: String? = nil
     let via: String?
 }
 
@@ -1013,6 +1016,7 @@ final class LiveActivityEngine {
                 if let output, !output.isEmpty { terminalEntries[idx].output = output }
                 terminalEntries[idx].ok = ok
                 terminalEntries[idx].exitCode = exitCode
+                terminalEntries[idx].imageCommand = action.sourceEvent?.imageCommand ?? terminalEntries[idx].imageCommand
                 activeTerminalEntryId = terminalEntries[idx].id
             } else {
                 let entry = LiveTerminalEntry(
@@ -1025,6 +1029,7 @@ final class LiveActivityEngine {
                     isGit: isGit,
                     ok: ok,
                     exitCode: exitCode,
+                    imageCommand: action.sourceEvent?.imageCommand,
                     startedAt: action.ts,
                     origin: action.origin
                 )
@@ -1039,6 +1044,8 @@ final class LiveActivityEngine {
                 screenshotId: screenshotId,
                 title: title,
                 ts: action.ts,
+                request: action.sourceEvent?.imageRequest(),
+                imageCommand: action.sourceEvent?.imageCommand,
                 via: via
             )
             appendImageItem(item)

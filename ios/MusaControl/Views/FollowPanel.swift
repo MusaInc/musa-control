@@ -116,7 +116,6 @@ struct EvidenceView: View {
     @Environment(AppModel.self) private var app
     @State private var revisionDiff: String?
     @State private var fileText: String?
-    @State private var shot: Screenshot?
     @State private var buildLog: String?
 
     var body: some View {
@@ -147,7 +146,8 @@ struct EvidenceView: View {
         case "file.changed":
             VStack(spacing: 0) { fileBar; if let revisionDiff { DiffView(diff: revisionDiff, emptyText: "First snapshot of this file") } else { ProgressView().frame(maxHeight: .infinity) } }
         case "agent.image", "screenshot.new":
-            if let shot { ScreenshotDetail(shot: shot) } else { EmptyNote(icon: "photo", text: (path as NSString?)?.lastPathComponent ?? "Image", detail: "Loading…") }
+            if let request = event.imageRequest() { FullImage(path: request.path, query: request.query) }
+            else { ImageFailureView(message: "This event has no recorded image.") }
         case "agent.command", "agent.command_done", "agent.command_failed", "agent.test":
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -202,13 +202,6 @@ struct EvidenceView: View {
             if let revs = try? await app.client.get("/api/projects/\(loc.project.id)/revisions", ["path": loc.rel], as: [Revision].self), let r = revs.first,
                let d = try? await app.client.get("/api/revisions/\(r.id)/diff", as: RevisionDiff.self), let diff = d.diff { revisionDiff = diff; return }
             if let f = try? await app.client.get("/api/projects/\(loc.project.id)/file", ["path": loc.rel], as: FileContent.self) { fileText = f.text }
-        case "screenshot.new":
-            if let id = event.detail?["id"]?.number { shot = Screenshot(id: Int(id), ts: event.ts, project: event.project, session: event.session, path: path ?? "", width: event.detail?["width"]?.number.map { Int($0) }, height: event.detail?["height"]?.number.map { Int($0) }, bytes: nil, source: event.detail?["source"]?.string ?? "", note: nil) }
-        case "agent.image":
-            for _ in 0..<6 {
-                if let list = try? await app.client.get("/api/screenshots", ["session": event.session, "limit": "100"], as: [Screenshot].self), let s = list.first(where: { $0.path == path || $0.path.hasSuffix(path ?? "\u{0}") }) { shot = s; return }
-                try? await Task.sleep(nanoseconds: 700_000_000)
-            }
         case "build.started", "build.finished", "build.cancelled":
             if let b = event.detail?["build"]?.string, let l = try? await app.client.get("/api/builds/\(b)", as: BuildLog.self) { buildLog = l.text }
         default: break

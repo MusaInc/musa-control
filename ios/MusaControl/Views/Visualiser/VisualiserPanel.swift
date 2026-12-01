@@ -186,6 +186,8 @@ struct VisualItemView: View {
                     EmptyNote(icon: "cube", text: item.name, detail: "USDZ opens in Quick Look (rotate, zoom, AR).")
                     Button("Open in Quick Look") { Task { quickLook = await download() } }.buttonStyle(.borderedProminent).tint(Theme.accent)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            case "image":
+                FullImage(path: "/api/visuals/\(project.pathSegment)/file", query: ["path": item.path, "v": String(item.mtime)])
             case "other":
                 EmptyNote(icon: "doc", text: item.name, detail: "This file type has no preview. \(Fmt.bytes(item.size))")
             default:

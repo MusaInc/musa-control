@@ -74,8 +74,8 @@ struct FixtureTransport: GatewayTransport {
         }
         if method == "GET", path.range(of: "^/api/projects/[^/]+/(thumb|raw)$", options: .regularExpression) != nil,
            let u = Bundle.main.url(forResource: "shot-1", withExtension: "jpg", subdirectory: "Fixtures"), let d = try? Data(contentsOf: u) { return reply(d, type: "image/jpeg") }
-        if method == "GET", path.range(of: "^/api/screenshots/\\d+/image$", options: .regularExpression) != nil {
-            let id = path.split(separator: "/")[2]
+        if method == "GET", path.range(of: "^/api/(screenshots/\\d+/image|images/events/\\d+)$", options: .regularExpression) != nil {
+            let id = path.split(separator: "/").first(where: { Int($0) != nil }) ?? "0"
             let n = (Int(id) ?? 0) % 4
             if let u = Bundle.main.url(forResource: "shot-\(n)", withExtension: "jpg", subdirectory: "Fixtures"), let d = try? Data(contentsOf: u) { return reply(d, type: "image/jpeg") }
         }

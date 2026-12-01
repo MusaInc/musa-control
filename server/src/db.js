@@ -35,6 +35,9 @@ export function openDb(cfg) {
       note TEXT
     );
     CREATE INDEX IF NOT EXISTS screenshots_project ON screenshots(project, id);
+    CREATE TABLE IF NOT EXISTS screenshot_files (screenshot INTEGER PRIMARY KEY, file TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS event_images (event INTEGER PRIMARY KEY, file TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS screenshot_versions (screenshot INTEGER, file TEXT, PRIMARY KEY(screenshot, file));
     CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS managed_agents (
       id TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL, tmux TEXT NOT NULL,
@@ -59,6 +62,7 @@ export function openDb(cfg) {
       db.prepare("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?").run(cfg.eventsKeep);
       db.prepare("DELETE FROM revisions WHERE id <= (SELECT MAX(id) FROM revisions) - ?").run(cfg.revisionsKeep);
       db.prepare("DELETE FROM screenshots WHERE id <= (SELECT MAX(id) FROM screenshots) - ?").run(cfg.screenshotsKeep);
+      db.exec("DELETE FROM screenshot_files WHERE screenshot NOT IN (SELECT id FROM screenshots); DELETE FROM event_images WHERE event NOT IN (SELECT id FROM events); DELETE FROM screenshot_versions WHERE screenshot NOT IN (SELECT id FROM screenshots) OR (file NOT IN (SELECT file FROM event_images) AND file NOT IN (SELECT file FROM screenshot_files))");
     },
     close: () => db.close(),
   };

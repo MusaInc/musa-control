@@ -19,8 +19,8 @@ import crypto from "node:crypto";
 import readline from "node:readline";
 import { unifiedDiff } from "./diff.js";
 
-const IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i;
-const IMAGE_PATH_RE = /(?:\/(?:home|tmp|srv|var|Users)\/[^\s"'`<>|]+?\.(?:png|jpe?g|webp|gif))/gi;
+import { commandImageEvents, imageEvents, imagePathsIn, localImagePath } from "./image-paths.js";
+
 const GIT_CMD_RE = /^\s*(?:git\s+(?:status|diff|add|commit|push|pull|fetch|checkout|switch|branch|merge|rebase|stash|tag|reset|log|cherry-pick)\b[^\n]*)/i;
 const TEST_CMD_RE = /\b(?:pytest|jest|vitest|mocha|cargo\s+test|go\s+test|npm\s+(?:run\s+)?test|pnpm\s+test|yarn\s+test|node\s+--test|swift\s+test|xcodebuild\s+test|godot[^\n]*--test)\b/i;
 const PREVIEW_CMD_RE = /\b(?:http\.server|npm\s+run\s+(?:dev|start|preview|serve)|vite(?:\s|$)|next\s+dev|serve\s+-|python3?\s+-m\s+http|live-server)\b/i;
@@ -81,22 +81,14 @@ export const PROVIDER_MODELS = {
   },
 };
 
+const supportedAttachmentImage = /\.(png|jpe?g|webp|gif)$/i;
+
 function mimeForImage(p) {
   const ext = path.extname(String(p || "")).toLowerCase();
   if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
   if (ext === ".webp") return "image/webp";
   if (ext === ".gif") return "image/gif";
   return "image/png";
-}
-
-function extractImagePaths(text) {
-  if (!text) return [];
-  const found = new Set();
-  for (const m of String(text).matchAll(IMAGE_PATH_RE)) {
-    const p = m[0].replace(/[.,;:)\]]+$/, "");
-    if (fs.existsSync(p)) found.add(p);
-  }
-  return [...found];
 }
 
 async function readImageBase64(filePath) {
@@ -154,7 +146,7 @@ export class ClaudeStructuredRunner {
     this.seq = 0;
   }
 
-  async start(initialPrompt = "", attachments = []) {
+  async start() {
     const args = [
       "-p",
       "--input-format", "stream-json",
@@ -205,9 +197,6 @@ export class ClaudeStructuredRunner {
       request: { subtype: "initialize" },
     });
 
-    if (initialPrompt || attachments?.length) {
-      await this.send(initialPrompt, attachments);
-    }
     return { pid: this.pid, sessionId: this.sessionId, key: this.key };
   }
 
@@ -224,7 +213,7 @@ export class ClaudeStructuredRunner {
     const extraPaths = [];
     for (const att of attachments || []) {
       if (!att?.path) continue;
-      if (IMAGE_EXT.test(att.path) && fs.existsSync(att.path)) {
+      if (supportedAttachmentImage.test(att.path) && fs.existsSync(att.path)) {
         try {
           const img = await readImageBase64(att.path);
           content.push({ type: "image", source: { type: "base64", ...img } });
@@ -364,6 +353,8 @@ export class ClaudeStructuredRunner {
         if (b.type === "text" && b.text?.trim()) {
           this.onState?.({ lastMessage: b.text });
           this.onEvent({ kind: "agent.message", key: `msg:${msg.uuid || ++this.seq}`, title: b.text.slice(0, 160), detail: { text: clip(b.text, 40000) } });
+          imageEvents(imagePathsIn(b.text, { linksOnly: true }), `msg:${msg.uuid || ++this.seq}`, null,
+            { via: "generated", cwd: this.cwd, candidate: true }).forEach(this.onEvent);
         } else if (b.type === "tool_use") {
           this.toolCalls.set(b.id, { name: b.name, input: b.input || {} });
           this._emitToolUse(b);
@@ -447,7 +438,7 @@ export class ClaudeStructuredRunner {
         follow: filePath ? { view: "diff", path: filePath } : null,
       });
     } else if (name === "Read" && inp.file_path) {
-      if (IMAGE_EXT.test(inp.file_path)) {
+      if (localImagePath(inp.file_path)) {
         this.onEvent({
           kind: "agent.image",
           key: `tu:${b.id}`,
@@ -495,14 +486,9 @@ export class ClaudeStructuredRunner {
       : Array.isArray(b.content)
         ? b.content.filter((c) => c.type === "text").map((c) => c.text).join("\n")
         : "";
-    for (const imgPath of extractImagePaths(outText)) {
-      this.onEvent({
-        kind: "agent.image",
-        key: `img:${b.tool_use_id}:${imgPath}`,
-        title: path.basename(imgPath),
-        detail: { path: imgPath, source: "agent", via: "command" },
-        follow: { view: "screenshot", path: imgPath },
-      });
+    if (!localImagePath(call?.input?.file_path)) {
+      commandImageEvents(call?.name === "Bash" && !b.is_error ? call.input.command : "", outText,
+        `img:${b.tool_use_id}`, null, call?.input?.cwd || this.cwd, b.tool_use_id).forEach(this.onEvent);
     }
     if (call?.name === "Bash") {
       const cmd = String(call.input?.command || "");
@@ -512,7 +498,7 @@ export class ClaudeStructuredRunner {
         kind,
         key: `tr:${b.tool_use_id}`,
         title: call.input?.description || cmd.slice(0, 160),
-        detail: { command: cmd, output: clip(outText, 12000), ok: !b.is_error, toolUseId: b.tool_use_id },
+        detail: { command: cmd, output: clip(outText, 12000), ok: !b.is_error, toolUseId: b.tool_use_id, commandRef: b.tool_use_id },
         follow: isTest ? { view: "tests" } : { view: "terminal" },
       });
     }
@@ -549,7 +535,7 @@ export class CodexStructuredRunner {
     this.seq = 0;
   }
 
-  async start(initialPrompt = "", attachments = []) {
+  async start() {
     this.proc = spawn(this.binary, ["app-server", "--stdio"], {
       cwd: this.cwd,
       env: { ...process.env, ...this.env },
@@ -593,9 +579,6 @@ export class CodexStructuredRunner {
     this.sessionId = threadRes?.thread?.id || threadRes?.threadId || this.sessionId || this.id;
     this.key = `codex:${this.sessionId}`;
 
-    if (initialPrompt || attachments?.length) {
-      await this.send(initialPrompt, attachments);
-    }
     return { pid: this.pid, sessionId: this.sessionId, key: this.key };
   }
 
@@ -626,7 +609,7 @@ export class CodexStructuredRunner {
     const extraPaths = [];
     for (const att of attachments || []) {
       if (!att?.path) continue;
-      if (IMAGE_EXT.test(att.path) && fs.existsSync(att.path)) {
+      if (supportedAttachmentImage.test(att.path) && fs.existsSync(att.path)) {
         input.push({ type: "localImage", path: att.path });
         this.onEvent({ kind: "agent.image", key: `att:${++this.seq}`, title: path.basename(att.path), detail: { path: att.path, source: "user" } });
       } else {
@@ -777,26 +760,20 @@ export class CodexStructuredRunner {
       if (text.trim()) {
         this.onState?.({ lastMessage: text });
         this.onEvent({ kind: "agent.message", key: `msg:${it.id || ++this.seq}`, title: text.slice(0, 160), detail: { text: clip(text, 40000) } });
+        imageEvents(imagePathsIn(text, { linksOnly: true }), `msg:${it.id || ++this.seq}`, null,
+          { via: "generated", cwd: this.cwd, candidate: true }).forEach(this.onEvent);
       }
     } else if (it.type === "commandExecution") {
       const cmd = Array.isArray(it.command) ? it.command.join(" ") : String(it.command || "");
       const out = it.aggregatedOutput || it.aggregated_output || "";
       const ok = (it.exitCode ?? it.exit_code ?? 0) === 0;
       const isTest = TEST_CMD_RE.test(cmd);
-      for (const imgPath of extractImagePaths(out)) {
-        this.onEvent({
-          kind: "agent.image",
-          key: `img:${it.id}:${imgPath}`,
-          title: path.basename(imgPath),
-          detail: { path: imgPath, source: "agent", via: "command" },
-          follow: { view: "screenshot", path: imgPath },
-        });
-      }
+      commandImageEvents(ok ? cmd : "", out, `img:${it.id}`, null, it.cwd || this.cwd, it.id).forEach(this.onEvent);
       this.onEvent({
         kind: !ok ? "agent.command_failed" : isTest ? "agent.test" : "agent.command_done",
         key: `cdone:${it.id || ++this.seq}`,
         title: cmd.slice(0, 160),
-        detail: { command: cmd, output: clip(out, 12000), exitCode: it.exitCode ?? it.exit_code, ok, itemId: it.id },
+        detail: { command: cmd, output: clip(out, 12000), exitCode: it.exitCode ?? it.exit_code, ok, itemId: it.id, commandRef: it.id },
         follow: isTest ? { view: "tests" } : { view: "terminal" },
       });
     } else if (it.type === "fileChange" && it.changes) {
@@ -812,17 +789,15 @@ export class CodexStructuredRunner {
           follow: { view: "diff", path: filePath },
         });
       }
-    } else if ((it.type === "imageView" || it.type === "imageGeneration") && it.path) {
-      this.onEvent({
-        kind: "agent.image",
-        key: `img:${it.id}`,
-        title: path.basename(it.path),
-        detail: { path: it.path, source: "agent", via: it.type === "imageGeneration" ? "generated" : "view" },
-        follow: { view: "screenshot", path: it.path },
-      });
+    } else if (["imageView", "imageGeneration"].includes(it.type)) {
+      const file = localImagePath(it.path || it.savedPath || it.saved_path);
+      if (file) imageEvents([file], `img:${it.id}`, null,
+        { via: it.type === "imageGeneration" ? "generated" : "view", cwd: this.cwd }).forEach(this.onEvent);
     } else if (it.type === "mcpToolCall" || it.type === "dynamicToolCall" || it.type === "webSearch") {
       const toolName = it.tool || it.name || it.type;
       const isSearch = it.type === "webSearch";
+      const file = /(?:^|[._])view_image$/.test(toolName) && localImagePath((it.arguments || it.input)?.path);
+      if (file) imageEvents([file], `img:${it.id}`, null, { via: "view", cwd: this.cwd }).forEach(this.onEvent);
       this.onEvent({
         kind: "agent.tool",
         key: `tool:${it.id || ++this.seq}`,
@@ -888,11 +863,12 @@ export class AgyStructuredRunner {
     this.closed = false;
     this.working = false;
     this.turnStartedAt = 0;
+    this.toolCalls = new Map();
     this.accumulatedText = "";
     this.seq = 0;
   }
 
-  async start(initialPrompt = "", attachments = []) {
+  async start() {
     const args = ["acp", "--stdio", "--process-per-session"];
     this.proc = spawn(this.binary, args, {
       cwd: this.cwd,
@@ -938,11 +914,6 @@ export class AgyStructuredRunner {
       await this._request("session/set_mode", { sessionId: this.sessionId, modeId: this.mode }).catch(() => {});
     }
 
-    if (initialPrompt || attachments?.length) {
-      this.send(initialPrompt, attachments).catch((e) => {
-        this.onEvent({ kind: "agent.error", key: `err:${++this.seq}`, title: e.message, detail: {}, notify: true });
-      });
-    }
     return { pid: this.pid, sessionId: this.sessionId, key: this.key };
   }
 
@@ -971,7 +942,7 @@ export class AgyStructuredRunner {
     const extraPaths = [];
     for (const att of attachments || []) {
       if (!att?.path) continue;
-      if (IMAGE_EXT.test(att.path) && fs.existsSync(att.path)) {
+      if (supportedAttachmentImage.test(att.path) && fs.existsSync(att.path)) {
         try {
           const img = await readImageBase64(att.path);
           prompt.push({ type: "image", mimeType: img.media_type, data: img.data });
@@ -1005,6 +976,8 @@ export class AgyStructuredRunner {
       if (this.accumulatedText.trim()) {
         this.onState?.({ lastMessage: this.accumulatedText });
         this.onEvent({ kind: "agent.message", key: `msg:${++this.seq}`, title: this.accumulatedText.slice(0, 160), detail: { text: clip(this.accumulatedText, 40000) } });
+        imageEvents(imagePathsIn(this.accumulatedText, { linksOnly: true }), `msg:${this.seq}`, null,
+          { via: "generated", cwd: this.cwd, candidate: true }).forEach(this.onEvent);
         this.accumulatedText = "";
       }
       this.onState?.({ turn: "idle" });
@@ -1104,35 +1077,34 @@ export class AgyStructuredRunner {
       } else if (kind === "agent_thought_chunk" && u.content?.text) {
         this.onEvent({ kind: "agent.thinking_delta", key: `td:${++this.seq}`, title: "", detail: { delta: u.content.text }, persist: false });
       } else if (kind === "tool_call" || kind === "tool_call_update") {
-        const title = u.title || u.toolCallId || "Tool";
+        const title = u.title || this.toolCalls.get(u.toolCallId)?.title || u.toolCallId || "Tool";
         const isDone = u.status === "completed" || u.status === "failed";
-        const firstLoc = Array.isArray(u.locations) ? u.locations[0] : null;
-        const locPath = firstLoc?.path || null;
+        const previous = this.toolCalls.get(u.toolCallId);
+        const locations = u.locations || previous?.locations || [];
+        const toolKind = String(u.kind || previous?.kind || "").toLowerCase();
+        const raw = u.rawInput || previous?.rawInput || {};
+        const firstLoc = locations[0];
+        const locPath = firstLoc?.path || raw.file_path || raw.absolute_path || raw.path || null;
         const locLine = firstLoc?.line || null;
         if (!isDone && kind === "tool_call") {
-          const acpKind = String(u.kind || "").toLowerCase();
-          if (acpKind === "read" && locPath) {
-            if (IMAGE_EXT.test(locPath)) {
-              this.onEvent({ kind: "agent.image", key: `tc-start:${u.toolCallId}`, title: path.basename(locPath), detail: { path: locPath, source: "agent", via: "read" }, follow: { view: "screenshot", path: locPath }, persist: false });
-            } else {
-              this.onEvent({ kind: "agent.read", key: `tc-start:${u.toolCallId}`, title: `Reading ${path.basename(locPath)}`, detail: { path: locPath, startLine: locLine }, follow: { view: "file", path: locPath }, persist: false });
-            }
-          } else if (acpKind === "execute") {
-            this.onEvent({ kind: "agent.command", key: `tc-start:${u.toolCallId}`, title, detail: { command: title }, follow: followForCommand(title), persist: false });
-          } else if (acpKind === "search") {
+          this.toolCalls.set(u.toolCallId, u);
+          if (toolKind === "read" && locPath && !localImagePath(locPath)) {
+            this.onEvent({ kind: "agent.read", key: `tc-start:${u.toolCallId}`, title: `Reading ${path.basename(locPath)}`, detail: { path: locPath, startLine: locLine }, follow: { view: "file", path: locPath }, persist: false });
+          } else if (toolKind === "execute") {
+            this.onEvent({ kind: "agent.command", key: `tc-start:${u.toolCallId}`, title, detail: { command: title, commandRef: u.toolCallId }, follow: followForCommand(title), persist: false });
+          } else if (toolKind === "search") {
             this.onEvent({ kind: "agent.tool", key: `tc-start:${u.toolCallId}`, title, detail: { tool: "search", query: title, path: locPath }, follow: { view: "search", query: title, ...(locPath ? { path: locPath } : {}) }, persist: false });
           }
         }
         if (isDone) {
+          this.toolCalls.delete(u.toolCallId);
           const text = Array.isArray(u.content) ? u.content.map((c) => c.content?.text || c.text || "").join("\n") : "";
-          for (const imgPath of extractImagePaths(text)) {
-            this.onEvent({
-              kind: "agent.image",
-              key: `img:${u.toolCallId}:${imgPath}`,
-              title: path.basename(imgPath),
-              detail: { path: imgPath, source: "agent", via: "command" },
-              follow: { view: "screenshot", path: imgPath },
-            });
+          const images = [...new Set([locPath, ...locations.map((loc) => loc.path)].filter(localImagePath))];
+          if (toolKind === "read" && images.length) {
+            imageEvents(images, `img:${u.toolCallId}`, null, { via: "read", cwd: this.cwd }).forEach(this.onEvent);
+          } else {
+            commandImageEvents(toolKind === "execute" && u.status === "completed" ? raw.command || previous?.title : "",
+              text, `img:${u.toolCallId}`, null, this.cwd, u.toolCallId).forEach(this.onEvent);
           }
           const diffBlock = Array.isArray(u.content) ? u.content.find((c) => c.type === "diff") : null;
           if (diffBlock?.path) {
@@ -1148,13 +1120,12 @@ export class AgyStructuredRunner {
               follow: { view: "diff", path: diffBlock.path },
             });
           } else {
-            const acpKind = String(u.kind || "").toLowerCase();
-            const isExec = acpKind === "execute";
+            const isExec = toolKind === "execute";
             this.onEvent({
               kind: u.status === "failed" ? "agent.command_failed" : isExec ? "agent.command_done" : "agent.tool",
               key: `tc:${u.toolCallId}:${u.status}`,
               title,
-              detail: { tool: title, command: isExec ? title : null, output: clip(text, 8000), ok: u.status !== "failed", path: locPath },
+              detail: { tool: title, command: isExec ? title : null, commandRef: u.toolCallId, output: clip(text, 8000), ok: u.status !== "failed", path: locPath },
               follow: isExec ? followForCommand(title) : BROWSER_TOOL_RE.test(title) ? { view: "vnc" } : { view: "activity" },
             });
           }

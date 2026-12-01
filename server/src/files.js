@@ -6,6 +6,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { IMAGE_EXT } from "./image-paths.js";
 import { run } from "./exec.js";
 
 export const sha1 = (buf) => crypto.createHash("sha1").update(buf).digest("hex");
@@ -13,13 +14,13 @@ const TEXT_EXT = new Set(["js", "mjs", "cjs", "ts", "tsx", "jsx", "json", "md", 
   "gdshaderinc", "swift", "kt", "kts", "java", "sh", "yml", "yaml", "toml", "cfg", "ini", "xml", "plist", "svg", "sql", "rs", "go", "c",
   "h", "cpp", "hpp", "m", "mm", "rb", "php", "vue", "svelte", "tscn", "tres", "import", "godot", "gradle", "properties", "csv", "lock",
   "env.example", "conf", "service", "dockerfile", "makefile", "gitignore", "license", "glsl", "wgsl", "lua"]);
-const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml",
+const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", tif: "image/tiff", tiff: "image/tiff", avif: "image/avif", svg: "image/svg+xml",
   mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", m4v: "video/mp4", pdf: "application/pdf", wav: "audio/wav", mp3: "audio/mpeg",
   json: "application/json", html: "text/html", txt: "text/plain", md: "text/markdown" };
 
 export function extOf(name) { const b = path.basename(name).toLowerCase(); return b.includes(".") ? b.split(".").pop() : b; }
 export function mimeOf(name) { return MIME[extOf(name)] || "application/octet-stream"; }
-export function isImage(name) { return ["png", "jpg", "jpeg", "gif", "webp"].includes(extOf(name)); }
+export function isImage(name) { return IMAGE_EXT.test(name); }
 
 export function looksText(buf, name) {
   if (TEXT_EXT.has(extOf(name))) return !buf.subarray(0, 8000).includes(0);
@@ -218,18 +219,35 @@ export function createFiles(cfg, projects, events, db) {
     return { mode, results };
   }
 
-  // Downscaled JPEG preview for galleries (cached by path+mtime).
+  // Publish thumbnails atomically so concurrent requests and retries never
+  // serve an incomplete thumbnail left behind by a timed-out encoder.
+  const thumbnails = new Map();
   async function thumbnail(full, width = 480) {
     const st = await fsp.stat(full);
-    const key = sha1(`${full}:${st.mtimeMs}:${width}`);
+    width = Math.max(32, Math.min(1600, Math.trunc(width) || 480));
+    const key = sha1(`v2:${full}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}:${width}`);
     const dir = path.join(cfg.dataDir, "thumbs");
-    await fsp.mkdir(dir, { recursive: true });
+    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
     const out = path.join(dir, key + ".jpg");
-    if (!fs.existsSync(out)) {
-      const r = await run("ffmpeg", ["-loglevel", "error", "-y", "-i", full, "-vf", `scale='min(${width},iw)':-2`, "-frames:v", "1", "-q:v", "5", out], { timeout: 20_000 });
-      if (r.code !== 0) throw Object.assign(new Error("Thumbnail failed"), { status: 422 });
+    if (fs.existsSync(out)) return out;
+    if (!thumbnails.has(key)) {
+      const temp = path.join(dir, `.${crypto.randomUUID()}.jpg`);
+      const pending = (async () => {
+        try {
+          const r = await run("ffmpeg", ["-loglevel", "error", "-threads", "1", "-i", full, "-vf",
+            `scale=w='min(${width},iw)':h='min(${width},ih)':force_original_aspect_ratio=decrease`,
+            "-frames:v", "1", "-q:v", "5", temp], { timeout: 20_000 });
+          if (r.code !== 0 || !fs.existsSync(temp)) throw Object.assign(new Error("Image preview could not be generated"), { status: 422 });
+          await fsp.rename(temp, out);
+          return out;
+        } finally {
+          thumbnails.delete(key);
+          await fsp.unlink(temp).catch(() => {});
+        }
+      })();
+      thumbnails.set(key, pending);
     }
-    return out;
+    return thumbnails.get(key);
   }
 
   return { list, read, write, upload, mkdir, move, remove, trashList, restore, search, thumbnail };

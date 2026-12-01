@@ -149,20 +149,11 @@ struct SplitToolPane: View {
 
 private struct SplitImagePreview: View {
     let image: InspectionImage
-    @Environment(AppModel.self) private var app
-    @State private var loaded: UIImage?
 
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
-            if let img = loaded {
-                ZoomableImage(image: img)
-            } else {
-                ProgressView()
-            }
-        }
-        .task(id: image.id) {
-            loaded = await ImageCache.shared.image(client: app.client, path: image.apiPath, query: image.query)
+            FullImage(path: image.apiPath, query: image.query)
         }
     }
 }

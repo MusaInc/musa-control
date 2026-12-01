@@ -5,15 +5,16 @@
 //   follow = what a visual panel can genuinely show for it:
 //     {view:"file", path} | {view:"diff", path} | {view:"screenshot", path}
 //     {view:"vnc"} | {view:"preview", url?} | {view:"tests"} | {view:"activity"}
-const IMAGE = /\.(png|jpe?g|webp|gif)$/i;
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { commandImageEvents, imageEvents, imagePathsIn, localImagePath } from "./image-paths.js";
+
 const TEST_CMD = /\b(npm (run )?test|pnpm test|yarn test|pytest|jest|vitest|playwright test|go test|cargo test|swift test|xcodebuild test|run_tests\.gd|node --test|npm run check|ctest)\b/;
 const PREVIEW_CMD = /\b(http\.server|npm run (dev|start|preview|serve)|vite( |$)|next dev|serve -|python3? -m http|live-server|godot .*--export.*web)\b/;
 const BROWSER_TOOL = /chrome|playwright|browser|computer|screenshot|puppeteer|cdp|blender|desktop/i;
 const GUI_CMD = /\b(blender|chromium|google-chrome|firefox|godot|gimp|inkscape|xdotool|xvfb-run|playwright)\b|DISPLAY=:\d+/i;
-const SCREENSHOT_CMD = /(screenshot|--shot|capture|filmstrip|import -window|scrot|grim|render|contact.?sheet)/i;
 
 const short = (s, n = 160) => { const t = String(s ?? "").replace(/<\/?pasted_content[^>]*>/g, " ").replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n - 1) + "…" : t; };
-const imagePathsIn = (s) => [...new Set([...String(s || "").matchAll(/(\/(?:home|tmp|srv|var|Users)\/[^\s'"`<>|;()]+?\.(?:png|jpe?g|webp|gif))/gi)].map((m) => m[1]))];
 const guiAppOf = (cmd) => {
   const m = String(cmd || "").match(/\b(blender|chromium|google-chrome|firefox|godot|gimp|inkscape|playwright)\b/i);
   if (m) return m[1].toLowerCase().replace("google-chrome", "Chrome");
@@ -58,10 +59,11 @@ export function parseClaudeLine(line, state = {}) {
           const p = state.pending[b.tool_use_id]; delete state.pending[b.tool_use_id];
           let text = b.content; if (Array.isArray(text)) text = text.map((x) => x.text || "").join("\n");
           if (p.kind === "command") {
-            out.push({ kind: b.is_error ? "agent.command_failed" : "agent.command_done", key: b.tool_use_id + ":r", ts, persist: Boolean(b.is_error) || p.test,
-              title: `${b.is_error ? "Failed" : "Finished"}: ${short(p.command, 120)}`, detail: { command: p.command, output: String(text || "").slice(-6000), ok: !b.is_error, test: p.test },
+            const images = commandImageEvents(b.is_error ? "" : p.command, text, b.tool_use_id, ts, p.cwd || e.cwd || state.cwd);
+            out.push({ kind: b.is_error ? "agent.command_failed" : "agent.command_done", key: b.tool_use_id + ":r", ts, persist: Boolean(b.is_error) || p.test || images.length > 0,
+              title: `${b.is_error ? "Failed" : "Finished"}: ${short(p.command, 120)}`, detail: { command: p.command, commandRef: b.tool_use_id, output: String(text || "").slice(-6000), ok: !b.is_error, test: p.test },
               follow: p.test ? { view: "tests" } : { view: "activity" } });
-            for (const img of imagePathsIn(text)) if (SCREENSHOT_CMD.test(p.command) || IMAGE.test(img)) out.push({ kind: "agent.image", key: b.tool_use_id + ":" + img, ts, title: `Captured ${img.split("/").pop()}`, detail: { path: img, via: "command" }, follow: { view: "screenshot", path: img } });
+            out.push(...images);
           }
         }
       }
@@ -74,13 +76,14 @@ export function parseClaudeLine(line, state = {}) {
       if (b.type === "text" && b.text?.trim()) {
         state.lastMessage = b.text;
         out.push({ kind: "agent.message", key, ts, title: short(b.text, 200), detail: { text: b.text.slice(0, 20000), sidechain } });
+        out.push(...imageEvents(imagePathsIn(b.text, { linksOnly: true }), key, ts, { via: "generated", cwd: e.cwd || state.cwd, candidate: true }));
       } else if (b.type === "tool_use") {
         const name = b.name, inp = b.input || {};
         state.pending = state.pending || {};
         state.turn = "working";
         if (name === "Bash") {
-          const ev = commandEvent(inp.command || "", { description: inp.description || null, tool: "Bash" }, b.id, ts);
-          state.pending[b.id] = { kind: "command", command: inp.command || "", test: ev.kind === "agent.test" };
+          const ev = commandEvent(inp.command || "", { description: inp.description || null, tool: "Bash", commandRef: b.id }, b.id, ts);
+          state.pending[b.id] = { kind: "command", command: inp.command || "", cwd: inp.cwd || e.cwd || state.cwd, test: ev.kind === "agent.test" };
           out.push(ev);
         } else if (["Edit", "MultiEdit", "Write", "NotebookEdit"].includes(name) && (inp.file_path || inp.notebook_path)) {
           const p = inp.file_path || inp.notebook_path;
@@ -90,7 +93,7 @@ export function parseClaudeLine(line, state = {}) {
             detail: { path: p, tool: name, change: name === "Write" ? "write" : "update", edits: edits?.slice(0, 20).map((x) => ({ old: String(x.old ?? "").slice(0, 6000), new: String(x.new ?? "").slice(0, 6000) })), ...(writtenContent != null ? { writtenContent } : {}), bytes: name === "Write" ? String(inp.content || "").length : null },
             follow: { view: "diff", path: p } });
         } else if (name === "Read" && inp.file_path) {
-          if (IMAGE.test(inp.file_path)) out.push({ kind: "agent.image", key, ts, title: `Viewed ${inp.file_path.split("/").pop()}`, detail: { path: inp.file_path, via: "read" }, follow: { view: "screenshot", path: inp.file_path } });
+          if (localImagePath(inp.file_path)) out.push(...imageEvents([inp.file_path], key, ts, { via: "read", cwd: e.cwd || state.cwd }));
           else out.push({ kind: "agent.read", key, ts, persist: false, title: `Reading ${inp.file_path.split("/").pop()}`, detail: { path: inp.file_path, startLine: inp.offset || null, limit: inp.limit || null }, follow: { view: "file", path: inp.file_path } });
         } else if (name === "TodoWrite") {
           out.push({ kind: "agent.plan", key, ts, title: "Updated plan", detail: { items: (inp.todos || []).map((t) => ({ text: t.content, status: t.status })) } });
@@ -116,7 +119,10 @@ export function parseClaudeLine(line, state = {}) {
 }
 
 // ---------------- Codex ----------------
-const fileUrl = (p) => (String(p || "").startsWith("file://") ? decodeURIComponent(String(p).slice(7)) : String(p || ""));
+const fileUrl = (p) => {
+  try { return String(p || "").startsWith("file://") ? fileURLToPath(p) : String(p || ""); }
+  catch { return ""; }
+};
 const codexText = (content) => (Array.isArray(content) ? content.map((c) => c.text || "").join("\n") : String(content || ""));
 
 export function parseCodexLine(line, state = {}) {
@@ -130,7 +136,15 @@ export function parseCodexLine(line, state = {}) {
     state.cwd = p.cwd; state.sessionId = p.id || p.session_id; state.originator = p.originator; state.version = p.cli_version;
     return out;
   }
-  if (e.type === "turn_context" && p.cwd) state.cwd = state.cwd || p.cwd;
+  if (e.type === "turn_context" && p.cwd) state.turnCwd = p.cwd;
+  const cwd = fileUrl(state.turnCwd || state.cwd);
+  if (e.type === "response_item" && ["function_call", "custom_tool_call"].includes(p.type) &&
+      /(?:^|[._])view_image$/.test(p.name || "")) {
+    let args;
+    try { args = JSON.parse(p.arguments || p.input); } catch { return out; }
+    const image = localImagePath(args.path);
+    return image ? imageEvents([image], p.call_id || key, ts, { via: "view", cwd }) : out;
+  }
   if (e.type === "event_msg" && p.type === "thread_settings_applied") state.model = p.thread_settings?.model || state.model;
   if (e.type !== "event_msg") return out;
   if (p.type === "task_started") { state.turn = "working"; return out; }
@@ -152,15 +166,16 @@ export function parseCodexLine(line, state = {}) {
     case "AgentMessage": {
       const t = codexText(it.content);
       if (t.trim()) { state.lastMessage = t; out.push({ kind: "agent.message", key, ts, title: short(t, 200), detail: { text: t.slice(0, 20000), phase: it.phase } }); }
+      out.push(...imageEvents(imagePathsIn(t, { linksOnly: true }), key, ts, { via: "generated", cwd, candidate: true }));
       break;
     }
     case "CommandExecution": {
       const cmd = Array.isArray(it.command) ? (it.command[0]?.endsWith("bash") && it.command[1] === "-lc" ? it.command.slice(2).join(" ") : it.command.join(" ")) : String(it.command || "");
       const code = it.exit_code === undefined || it.exit_code === null ? null : Number(it.exit_code);
-      const ev = commandEvent(cmd, { exitCode: code, output: String(it.aggregated_output || "").slice(-6000), cwd: fileUrl(it.cwd), ok: code === 0 }, key, ts);
+      const ev = commandEvent(cmd, { exitCode: code, commandRef: it.id, output: String(it.aggregated_output || "").slice(-6000), cwd: fileUrl(it.cwd), ok: code === 0 }, key, ts);
       if (code !== null && code !== 0) { ev.title = `Failed (${code}): ${short(cmd, 120)}`; if (ev.kind === "agent.command") ev.kind = "agent.command_failed"; }
       out.push(ev);
-      for (const img of imagePathsIn(it.aggregated_output)) if (SCREENSHOT_CMD.test(cmd) || IMAGE.test(img)) out.push({ kind: "agent.image", key: key + ":" + img, ts, title: `Captured ${img.split("/").pop()}`, detail: { path: img, via: "command" }, follow: { view: "screenshot", path: img } });
+      out.push(...commandImageEvents(code === 0 ? cmd : "", it.aggregated_output ?? it.aggregatedOutput, key, ts, fileUrl(it.cwd) || cwd, it.id));
       break;
     }
     case "FileChange": {
@@ -171,9 +186,10 @@ export function parseCodexLine(line, state = {}) {
       }
       break;
     }
-    case "ImageView": {
-      const path = fileUrl(it.path);
-      out.push({ kind: "agent.image", key, ts, title: `Viewed ${path.split("/").pop()}`, detail: { path, via: "view" }, follow: { view: "screenshot", path } });
+    case "ImageView":
+    case "ImageGeneration": {
+      const file = localImagePath(it.path || it.saved_path || it.savedPath);
+      if (file) out.push(...imageEvents([file], key, ts, { cwd, via: it.type === "ImageView" ? "view" : "generated" }));
       break;
     }
     case "McpToolCall": {
@@ -234,20 +250,25 @@ export function parseGeminiLine(line, state = {}) {
     const args = tc.args || {};
     const failed = tc.status !== "success";
     if (GEMINI_SHELL.test(tc.name)) {
-      const out0 = typeof tc.resultDisplay === "string" ? tc.resultDisplay : "";
+      const out0 = [geminiText(tc.resultDisplay), ...(Array.isArray(tc.result) ? tc.result.map((r) =>
+        geminiText(r.functionResponse?.response?.output || r.text || r.output)) : [])].filter(Boolean).join("\n");
       const code = /Exit Code: (\d+)/.exec(out0)?.[1];
-      const ev = commandEvent(String(args.command || ""), { exitCode: code ? Number(code) : failed ? 1 : 0, output: out0.slice(-6000), cwd: args.directory || state.cwd || null, ok: !failed }, k, ts);
+      const ev = commandEvent(String(args.command || ""), { commandRef: k, exitCode: code ? Number(code) : failed ? 1 : 0, output: out0.slice(-6000), cwd: args.directory || state.cwd || null, ok: !failed }, k, ts);
       if (failed || (code && code !== "0")) { ev.title = `Failed: ${short(args.command, 120)}`; if (ev.kind === "agent.command") ev.kind = "agent.command_failed"; }
       out.push(ev);
-      for (const img of imagePathsIn(out0)) out.push({ kind: "agent.image", key: k + ":" + img, ts, title: `Captured ${img.split("/").pop()}`, detail: { path: img, via: "command" }, follow: { view: "screenshot", path: img } });
+      const dir = args.directory || args.dir_path;
+      const shellCwd = dir && state.cwd ? path.resolve(state.cwd, dir) : dir || state.cwd;
+      out.push(...commandImageEvents(failed ? "" : args.command, out0, k, ts, shellCwd));
     } else if (GEMINI_EDIT.test(tc.name) && args.file_path) {
       if (failed) { out.push({ kind: "agent.error", key: k, ts, title: `Edit failed: ${String(args.file_path).split("/").pop()}`, detail: { path: args.file_path } }); continue; }
       const diff = typeof tc.resultDisplay === "object" && tc.resultDisplay?.fileDiff ? String(tc.resultDisplay.fileDiff).slice(0, 60000) : null;
       out.push({ kind: "agent.edit", key: k, ts, title: `${tc.name === "write_file" ? "Wrote" : "Edited"} ${String(args.file_path).split("/").pop()}`,
         detail: { path: args.file_path, change: tc.name === "write_file" ? "write" : "update", diff }, follow: { view: "diff", path: args.file_path } });
-    } else if (tc.name === "read_file" && (args.file_path || args.absolute_path)) {
-      const p = String(args.file_path || args.absolute_path);
-      if (IMAGE.test(p)) out.push({ kind: "agent.image", key: k, ts, title: `Viewed ${p.split("/").pop()}`, detail: { path: p, via: "view" }, follow: { view: "screenshot", path: p } });
+    } else if (/^(read_file|view_image|read_many_files)$/.test(tc.name) && (args.file_path || args.absolute_path || args.path || args.paths)) {
+      const files = [args.file_path || args.absolute_path || args.path, ...(Array.isArray(args.paths) ? args.paths : [])].filter(Boolean);
+      const p = String(files[0] || "");
+      const images = files.filter(localImagePath);
+      if (images.length) out.push(...imageEvents(images, k, ts, { via: "view", cwd: state.cwd }));
       else out.push({ kind: "agent.read", key: k, ts, persist: false, title: `Reading ${p.split("/").pop()}`, detail: { path: p, startLine: args.offset || args.start_line || null, limit: args.limit || null }, follow: { view: "file", path: p } });
     } else {
       const isSearch = /^(glob|search_file_content|grep_search|list_directory|find_by_name)$/.test(tc.name);
@@ -262,6 +283,7 @@ export function parseGeminiLine(line, state = {}) {
   if (t.trim() && once(`${e.id}:message`)) {
     state.lastMessage = t;
     out.push({ kind: "agent.message", key: `${e.id}:message`, ts, title: short(t, 200), detail: { text: t.slice(0, 20000) } });
+    out.push(...imageEvents(imagePathsIn(t, { linksOnly: true }), e.id, ts, { via: "generated", cwd: state.cwd, candidate: true }));
   }
   // A reply with text and no tool still running ends the turn.
   if (t.trim() && !pending && once(`${e.id}:done`)) {

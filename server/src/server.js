@@ -1,3 +1,4 @@
+import { pipeline } from "node:stream/promises";
 // HTTP API for the Musa Control app. Everything except /api/ping and
 // /api/pair requires a device token (Authorization: Bearer) — or, for pages
 // and media loaded inside web views, the short-lived mc_web cookie.
@@ -53,21 +54,30 @@ async function readBody(req, limit = 2 * 1024 * 1024) {
 async function readJson(req, limit) { const b = await readBody(req, limit); if (!b.length) return {}; try { return JSON.parse(b.toString("utf8")); } catch { throw Object.assign(new Error("Invalid JSON"), { status: 400 }); } }
 
 async function sendFile(req, res, full, { mime, cache = "private, max-age=60", extra = {} } = {}) {
-  const st = await fsp.stat(full);
-  const type = mime || mimeOf(full);
-  const range = req.headers.range && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
-  const base = { "Content-Type": type, "Cache-Control": cache, "Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff", ...extra };
-  if (type === "text/html" || type === "image/svg+xml") base["Content-Security-Policy"] = "sandbox allow-scripts";
-  if (range) {
-    let start = range[1] ? +range[1] : st.size - +range[2], end = range[1] && range[2] ? +range[2] : st.size - 1;
-    if (!range[1]) end = st.size - 1;
-    if (start > end || end >= st.size) { res.writeHead(416, { "Content-Range": `bytes */${st.size}` }); return res.end(); }
-    res.writeHead(206, { ...base, "Content-Range": `bytes ${start}-${end}/${st.size}`, "Content-Length": end - start + 1 });
-    return fs.createReadStream(full, { start, end }).pipe(res);
-  }
-  res.writeHead(200, { ...base, "Content-Length": st.size });
-  if (req.method === "HEAD") return res.end();
-  fs.createReadStream(full).pipe(res);
+  const handle = await fsp.open(full, "r");
+  try {
+    const st = await handle.stat();
+    const type = mime || mimeOf(full);
+    const range = req.headers.range && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+    const base = { "Content-Type": type, "Cache-Control": cache, "Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff", ...extra };
+    if (type === "text/html" || type === "image/svg+xml") base["Content-Security-Policy"] = "sandbox allow-scripts";
+    let options = {};
+    if (range) {
+      const start = range[1] ? Number(range[1]) : Math.max(0, st.size - Number(range[2]));
+      const end = range[1] && range[2] ? Math.min(Number(range[2]), st.size - 1) : st.size - 1;
+      if ((!range[1] && !range[2]) || start > end) {
+        res.writeHead(416, { "Content-Range": `bytes */${st.size}` });
+        return res.end();
+      }
+      options = { start, end };
+      res.writeHead(206, { ...base, "Content-Range": `bytes ${start}-${end}/${st.size}`, "Content-Length": end - start + 1 });
+    } else res.writeHead(200, { ...base, "Content-Length": st.size });
+    if (req.method === "HEAD") return res.end();
+    try { await pipeline(handle.createReadStream({ ...options, autoClose: false }), res); }
+    catch (err) {
+      if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET"].includes(err.code)) throw err;
+    }
+  } finally { await handle.close(); }
 }
 
 export function createServer(overrides = {}) {
@@ -407,12 +417,32 @@ export function createServer(overrides = {}) {
 
   // ---------- screenshots ----------
   route("GET", "/api/screenshots", ({ q }) => screenshots.list({ project: q.get("project"), session: q.get("session"), limit: Math.min(+q.get("limit") || 100, 500), before: q.get("before") }));
+  async function sendScreenshot(req, res, q, pending) {
+    // Limit how long the HTTP request waits. An in-progress archive capture
+    // can finish in the background and serve a later retry.
+    let timer;
+    let full;
+    try {
+      full = await Promise.race([pending, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error("Image is still being prepared"), { status: 425 })), 18_000);
+      })]);
+    } finally { clearTimeout(timer); }
+    if (res.destroyed) return;
+    if (+q.get("w") > 0) {
+      // If the preview encoder doesn't support a format, the client can still
+      // downsample the archived original.
+      full = await files.thumbnail(full, +q.get("w")).catch(() => full);
+    }
+    await sendFile(req, res, full, { cache: "private, no-store" });
+  }
   route("GET", "/api/screenshots/:id/image", async ({ params, q, req, res }) => {
-    const s = screenshots.get(params.id);
-    if (!s || await fsp.realpath(s.path).catch(() => null) !== s.path) throw Object.assign(new Error("Screenshot gone"), { status: 404 });
-    const w = +q.get("w");
-    if (w) await sendFile(req, res, await files.thumbnail(s.path, Math.min(w, 1600)), { mime: "image/jpeg", cache: "private, max-age=3600" });
-    else await sendFile(req, res, s.path, { cache: "private, max-age=300" });
+    await sendScreenshot(req, res, q, screenshots.forScreenshot(params.id, q.get("v")));
+  }, { cookie: true });
+  function agentCwd(session) {
+    try { return agents.get(session).cwd; } catch { return null; }
+  }
+  route("GET", "/api/images/events/:id", async ({ params, q, req, res }) => {
+    await sendScreenshot(req, res, q, screenshots.forEvent(params.id, agentCwd));
   }, { cookie: true });
   // Captures taken in the app (preview snapshots) are stored by the gateway,
   // not written into the project tree.
@@ -437,7 +467,7 @@ export function createServer(overrides = {}) {
       const a = await agents.attachFile(s.project || "musa-control", `annotated-${path.basename(s.path)}`, Buffer.from(String(body.annotatedPng), "base64"));
       extra = `\nAnnotated copy (my markings): ${a.path}`;
     }
-    const text = `${String(body.text || "Look at this screenshot.").trim()}\n\nScreenshot: ${s.path}${extra}`;
+    const text = `${String(body.text || "Look at this screenshot.").trim()}\n\nScreenshot: ${await screenshots.forScreenshot(s.id)}${extra}`;
     return agents.send(String(body.agent), text);
   }, { bodyLimit: 30 * 1024 * 1024 });
 
@@ -583,12 +613,13 @@ export function createServer(overrides = {}) {
   async function start() {
     await new Promise((r) => server.listen(cfg.port, cfg.host, r));
     await agents.start();
+    screenshots.recoverRecent(agentCwd).catch(console.error);
     if (relay) { ensureRelayPushDevice(); relay.start(); }
     const repos = () => [...new Set([...projects.all().values()].map((p) => p.github).filter(Boolean))];
     ghTimer = setInterval(() => github.watch(repos()).catch(() => {}), 60_000);
     github.watch(repos()).catch(() => {});
     sysTimer = setInterval(() => system.snapshot().catch(() => {}), 60_000);
-    pruneTimer = setInterval(() => db.prune(), 3600_000);
+    pruneTimer = setInterval(() => { db.prune(); screenshots.prune().catch(console.error); }, 3600_000);
     return server.address();
   }
   async function stop() {
