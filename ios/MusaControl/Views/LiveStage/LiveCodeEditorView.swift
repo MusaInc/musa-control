@@ -311,13 +311,13 @@ struct LiveCodeEditorView: View {
         switch action.payload {
         case .openFile(let project, let path, let startLine, _):
             activeFilePath = path
-            activeProjectId = project ?? app.locate(path)?.project ?? app.activeProjectId
+            activeProjectId = project ?? app.locate(path)?.project.id ?? app.activeProjectId
             isReconstructed = false
             await loadFileForReading(projectId: activeProjectId, path: path, startLine: startLine)
 
         case .editFile(let project, let path, let diff, let edits, let writtenContent, let revisionId, _):
             activeFilePath = path
-            activeProjectId = project ?? app.locate(path)?.project ?? app.activeProjectId
+            activeProjectId = project ?? app.locate(path)?.project.id ?? app.activeProjectId
             isReconstructed = true
             await loadAndAnimateEdit(
                 projectId: activeProjectId,
@@ -508,23 +508,23 @@ struct LiveCodeEditorView: View {
 
     private func fetchFileText(projectId: String?, path: String) async -> String? {
         if let loc = app.locate(path) {
-            if let f = try? await app.client.get("/api/projects/\(loc.project)/file", query: ["path": loc.rel], as: FileContent.self),
-               let content = f.content {
-                return content
+            if let f = try? await app.client.get("/api/projects/\(loc.project.id.pathSegment)/file", ["path": loc.rel], as: FileContent.self),
+               let text = f.text {
+                return text
             }
         }
         if let pid = projectId {
             let rel = resolveRelativePath(path, projectId: pid)
-            if let f = try? await app.client.get("/api/projects/\(pid)/file", query: ["path": rel], as: FileContent.self),
-               let content = f.content {
-                return content
+            if let f = try? await app.client.get("/api/projects/\(pid.pathSegment)/file", ["path": rel], as: FileContent.self),
+               let text = f.text {
+                return text
             }
         }
         return nil
     }
 
     private func resolveRelativePath(_ path: String, projectId: String) -> String {
-        if let loc = app.locate(path), loc.project == projectId { return loc.rel }
+        if let loc = app.locate(path), loc.project.id == projectId { return loc.rel }
         if let root = app.project(projectId)?.path, path.hasPrefix(root + "/") {
             return String(path.dropFirst(root.count + 1))
         }
@@ -708,12 +708,12 @@ struct LiveCodeSearchView: View {
         defer { isSearching = false }
 
         let mode = (tool.lowercased().contains("glob") || tool.lowercased().contains("find")) ? "name" : "content"
-        var q: [String: String] = ["q": query, "mode": mode, "limit": "60"]
+        var q: [String: String?] = ["q": query, "mode": mode, "limit": "60"]
         if let path, !path.isEmpty {
-            if let loc = app.locate(path), loc.project == pid { q["folder"] = loc.rel }
+            if let loc = app.locate(path), loc.project.id == pid { q["folder"] = loc.rel }
             else if !path.hasPrefix("/") { q["folder"] = path }
         }
-        if let resp = try? await app.client.get("/api/projects/\(pid)/search", query: q, as: SearchAPIResponse.self) {
+        if let resp = try? await app.client.get("/api/projects/\(pid.pathSegment)/search", q, as: SearchAPIResponse.self) {
             results = resp.results ?? resp.matches ?? []
         }
     }

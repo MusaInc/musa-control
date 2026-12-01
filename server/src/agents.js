@@ -485,7 +485,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   }
 
   // ---------- control ----------
-  async function launch({ agent, project, prompt = "", mode = "default", resume = null, allowDuplicate = false, model = null, effort = null, runtime = "tmux", attachments = [], previewHint = false }) {
+  async function launch({ agent, project, prompt = "", mode = "default", resume = null, allowDuplicate = false, model = null, effort = null, runtime = "tmux", attachments = [] }) {
     if (!AGENTS.includes(agent)) throw Object.assign(new Error("agent must be claude, codex or gemini"), { status: 400 });
     if (cfg.hosted) {
       if (agent !== "codex") throw Object.assign(new Error("This workspace uses your own ChatGPT subscription."), { status: 403 });
@@ -510,7 +510,6 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     const id = crypto.randomUUID();
     const pdir = previewDir ? previewDir(p.id) : null;
     if (pdir) fs.mkdirSync(pdir, { recursive: true });
-    if (pdir && previewHint && prompt && !resume) prompt = `${prompt}\n\n(Musa Control: to show me an image, chart, 3D model, HTML page or video while you work, save it into $MUSA_PREVIEW_DIR or run \`musa-preview <file>\`; it appears in my live Visualiser.)`;
     const binPath = { claude: cfg.claudeBinary, codex: cfg.codexBinary, gemini: agy }[agent];
     const binDir = path.dirname(binPath);
     const baseEnv = {

@@ -330,7 +330,7 @@ struct LiveTerminalStageView: View {
               let sid = engine.activeSessionId ?? app.focusedAgent,
               app.agent(sid)?.tmux != nil else { return }
         while !Task.isCancelled && entry.isRunning {
-            if let cap = try? await app.client.get("/api/agents/\(sid.pathSegment)/screen", query: ["ansi": "0", "lines": "160"], as: ScreenCapture.self) {
+            if let cap = try? await app.client.get("/api/agents/\(sid.pathSegment)/screen", ["ansi": "0", "lines": "160"], as: ScreenCapture.self) {
                 tmuxScreenTail = cap.text
             }
             try? await Task.sleep(nanoseconds: 1_200_000_000)

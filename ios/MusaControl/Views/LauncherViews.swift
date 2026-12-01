@@ -14,7 +14,6 @@ struct AgentLauncher: View {
     @State private var project: String?
     @State private var prompt = ""
     @AppStorage("launcher.permissionMode") private var mode = "default"
-    @AppStorage("launcher.previewHint") private var previewHint = true
     @State private var busy = false
     @State private var error: String?
     @State private var duplicate: String?
@@ -49,10 +48,6 @@ struct AgentLauncher: View {
                 .lineLimit(4...12).font(.system(size: 14)).focused($focus)
                 .padding(12).background(Theme.raised, in: RoundedRectangle(cornerRadius: 10))
                 .accessibilityIdentifier("launcher.prompt")
-            Toggle(isOn: $previewHint) {
-                Text("Enable visual artifact output ($MUSA_PREVIEW_DIR)").font(Theme.caption).foregroundStyle(Theme.textDim)
-            }
-            .toggleStyle(.switch).tint(Theme.accent)
             Text(runtime == "structured"
                  ? "Streams real-time messages, diffs, commands, images and approvals natively. Keeps running on the server if you disconnect."
                  : "Runs as an interactive CLI in tmux. Keeps working when you disconnect.")
@@ -166,7 +161,7 @@ struct AgentLauncher: View {
         Task {
             defer { busy = false }
             do {
-                var body: [String: Any] = ["agent": agent, "project": project, "prompt": prompt, "mode": mode, "allowDuplicate": allowDuplicate, "previewHint": previewHint, "runtime": runtime]
+                var body: [String: Any] = ["agent": agent, "project": project, "prompt": prompt, "mode": mode, "allowDuplicate": allowDuplicate, "runtime": runtime]
                 if !model.isEmpty { body["model"] = model }
                 if !effort.isEmpty { body["effort"] = effort }
                 let r = try await app.client.send("POST", "/api/agents", body, as: LaunchResult.self)
