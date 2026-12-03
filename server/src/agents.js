@@ -25,6 +25,7 @@ import { expand, resolveBinary } from "./config.js";
 import { agyArgs, agyRoot, agyConversations, agyWorkspaceConversation, agyModel, agySteps, createAgyImages, clean } from "./antigravity.js";
 import { createStructuredRunner, PROVIDER_MODELS } from "./structured-agents.js";
 
+export const SESSION_MARKER = "MUSA_CONTROL_SESSION";
 export const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 export const AGENTS = ["claude", "codex", "gemini"];
 export { PROVIDER_MODELS };
@@ -543,6 +544,9 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     const binDir = path.dirname(binPath);
     const baseEnv = {
       PATH: [binDir, BIN_DIR, process.env.PATH].filter(Boolean).join(":"),
+      // Inherited by every child, including ones that daemonize and leave the
+      // process tree; end() sweeps for it so closing a tab leaves no orphans.
+      [SESSION_MARKER]: id,
       ...(pdir ? { MUSA_PREVIEW_DIR: pdir } : {}),
       ...(providerEnv && !agy ? providerEnv(agent) : {}),
     };
@@ -642,7 +646,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       fs.writeFileSync(f, Object.entries(keyEnv).map(([k, v]) => `${k}=${shq(v)}`).join("\n") + "\n", { mode: 0o600 });
       pre = `set -a; . ${shq(f)}; set +a; rm -f ${shq(f)}; `;
     }
-    const previewEnv = pdir ? `export MUSA_PREVIEW_DIR=${shq(pdir)}; ` : "";
+    const previewEnv = `export ${SESSION_MARKER}=${shq(id)}; ` + (pdir ? `export MUSA_PREVIEW_DIR=${shq(pdir)}; ` : "");
     await tmux.newSession(name, p.path, `bash -lc ${shq(`${pre}${previewEnv}export PATH=${shq(env.PATH)}:"$PATH"; exec ${cmd}`)}`, { width: SIZE.w, height: SIZE.h });
     db.raw.prepare("INSERT INTO managed_agents(id,agent,project,cwd,tmux,session_id,created_at,title) VALUES(?,?,?,?,?,?,?,?)")
       .run(id, agent, p.id, p.path, name, agent === "claude" ? (resume || id) : resume, Date.now(), prompt.slice(0, 200) || null);
@@ -743,6 +747,27 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   // Pause freezes the agent and everything it started (SIGSTOP); nothing is
   // lost and resume continues exactly where it was. Model requests in flight
   // may time out while paused; the CLIs retry them.
+  // Processes of this user whose environment carries the session marker:
+  // catches `nohup server &` / setsid children that reparented to init.
+  async function markedProcesses(marker) {
+    if (process.platform !== "linux") return [];
+    const needle = Buffer.from(`\0${SESSION_MARKER}=${marker}\0`);
+    const uid = process.getuid?.();
+    const out = [];
+    let entries = [];
+    try { entries = await fsp.readdir("/proc"); } catch { return out; }
+    for (const e of entries) {
+      if (!/^\d+$/.test(e)) continue;
+      const pid = +e;
+      if (pid <= 1 || pid === process.pid) continue;
+      try {
+        if (uid != null && (await fsp.stat(`/proc/${e}`)).uid !== uid) continue;
+        const env = await fsp.readFile(`/proc/${e}/environ`);
+        if (Buffer.concat([Buffer.from([0]), env]).includes(needle)) out.push(pid);
+      } catch {}
+    }
+    return out;
+  }
   async function processTree(pid) {
     const r = await run("ps", ["-eo", "pid=,ppid="]);
     const kids = new Map();
@@ -775,9 +800,11 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     try { process.kill(pid, 0); return true; } catch { return false; }
   }
 
-  async function terminateTree(rootPid) {
-    if (!rootPid || rootPid <= 1) return { killed: [], verified: true };
-    const pids = (await processTree(rootPid)).filter((p) => p > 1 && p !== process.pid);
+  async function terminateTree(rootPid, marker = null) {
+    const tree = rootPid && rootPid > 1 ? await processTree(rootPid) : [];
+    const tagged = marker ? await markedProcesses(marker) : [];
+    const pids = [...new Set([...tree, ...tagged])].filter((p) => p > 1 && p !== process.pid);
+    if (!pids.length) return { killed: [], verified: true };
     // Resume first in case the session was paused (SIGSTOP blocks SIGTERM)
     for (const p of [...pids].reverse()) { try { process.kill(p, "SIGCONT"); } catch {} }
     for (const p of [...pids].reverse()) { try { process.kill(p, "SIGTERM"); } catch {} }
@@ -810,7 +837,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       const rootPid = runner.pid || s.pid;
       try { await runner.interrupt(); } catch {}
       try { await runner.stop(); } catch {}
-      const result = await terminateTree(rootPid);
+      const result = await terminateTree(rootPid, s.managed?.id);
       structuredRunners.delete(s.key);
       paused.delete(s.key);
       s.queued = [];
@@ -833,7 +860,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
         try { await resumeAgent(id); } catch {}
       }
       try { await tmux.sendKeys(tmuxName, ["C-c"]); await new Promise((r) => setTimeout(r, 250)); await tmux.sendKeys(tmuxName, ["C-c"]); } catch {}
-      const result = await terminateTree(rootPid);
+      const result = await terminateTree(rootPid, s.managed.id);
       await tmux.kill(tmuxName).catch(() => {});
       const tmuxGone = !(await tmux.hasSession(tmuxName).catch(() => false));
       const verified = result.verified && tmuxGone;

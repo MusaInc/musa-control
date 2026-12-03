@@ -97,6 +97,9 @@ enum LiveActionPayload: Equatable {
     case showImage(project: String?, path: String?, screenshotId: Int?, title: String, via: String?)
     case showVisual(project: String, path: String, kind: String)
     case showBrowser(project: String?, url: String?)
+    /// A page the agent itself fetched or navigated to (WebFetch, Playwright or
+    /// Chrome navigate, MCP fetch) or the query of its web search.
+    case openWeb(url: String?, query: String?, tool: String)
     case showDesktop(appName: String?)
 }
 
@@ -140,6 +143,14 @@ struct LiveTerminalEntry: Identifiable, Equatable {
     var imageCommand: String? = nil
     let startedAt: Double
     var origin: PlaybackOrigin
+}
+
+struct LiveWebVisit: Identifiable, Equatable {
+    let id: String
+    let url: String?
+    let query: String?
+    let tool: String
+    let ts: Double
 }
 
 struct LiveImageItem: Identifiable, Equatable {
@@ -357,6 +368,25 @@ enum LiveActivityInterpreter {
 
         case "agent.tool":
             let tool = detail?["tool"]?.string ?? ev.title
+            if followView == "web" {
+                let url = ev.follow?["url"]?.string
+                let query = ev.follow?["query"]?.string
+                guard url != nil || query != nil else { return nil }
+                let host = url.flatMap { URL(string: $0)?.host } ?? ""
+                return LiveAction(
+                    id: ev.stableId,
+                    ts: ev.ts,
+                    sessionId: ev.session,
+                    agentLabel: label,
+                    projectId: ev.project,
+                    surface: .browser,
+                    origin: .liveStream,
+                    title: url != nil ? "Opening \(host.isEmpty ? "page" : host)" : "Searching the web",
+                    subtitle: url ?? query,
+                    payload: .openWeb(url: url, query: query, tool: tool),
+                    sourceEvent: ev
+                )
+            }
             if followView == "vnc" {
                 return LiveAction(
                     id: ev.stableId,
@@ -372,7 +402,7 @@ enum LiveActivityInterpreter {
                     sourceEvent: ev
                 )
             }
-            if followView == "search" || ["Grep", "Glob", "LS", "grep_search", "find_by_name", "search_file_content", "list_directory", "webSearch"].contains(tool) {
+            if followView == "search" || ["Grep", "Glob", "LS", "grep_search", "find_by_name", "search_file_content", "list_directory"].contains(tool) {
                 let query = detail?["query"]?.string ?? ev.follow?["query"]?.string ?? ev.title
                 let path = detail?["path"]?.string ?? ev.follow?["path"]?.string
                 return LiveAction(
@@ -704,6 +734,7 @@ final class LiveActivityEngine {
     var sessionImages: [LiveImageItem] = []
     var activeImageId: String? = nil
     var previousImageId: String? = nil
+    var webVisits: [LiveWebVisit] = []
 
     /// Bumps whenever an animation should restart or advance.
     var playbackTick: Int = 0
@@ -713,6 +744,15 @@ final class LiveActivityEngine {
     private let maxTerminalEntries = 24
     private let maxOpenFiles = 16
     private let maxImages = 40
+    private let maxWebVisits = 30
+
+    /// Playback scheduling: each presented action stays on screen for a short,
+    /// speed-scaled dwell so the desktop stays readable. Actions that arrive
+    /// meanwhile queue (coalesced, and played faster the further behind the
+    /// desktop falls) instead of cutting each other off. The dwell timer always
+    /// advances the queue, whichever app is in front.
+    @ObservationIgnored private var advanceTask: Task<Void, Never>? = nil
+    @ObservationIgnored private(set) var isPresenting = false
 
     var queuedCount: Int { pendingQueue.count }
     var canStepBack: Bool { historyIndex > 0 }
@@ -778,8 +818,8 @@ final class LiveActivityEngine {
             return
         }
 
-        // If an edit is currently animating and queue already has items, queue + coalesce
-        if !pendingQueue.isEmpty {
+        // While the previous action is still on screen (or others are waiting), queue + coalesce
+        if isPresenting || !pendingQueue.isEmpty {
             enqueue(action)
             return
         }
@@ -826,6 +866,7 @@ final class LiveActivityEngine {
             sessionImages = []
             activeImageId = nil
             previousImageId = nil
+            webVisits = []
             currentAction = nil
             pinnedSurface = nil
             pinnedFilePath = nil
@@ -951,12 +992,48 @@ final class LiveActivityEngine {
         isFollowing = false
     }
 
-    /// Called by an animating surface (e.g. LiveCodeEditorView) when its current
-    /// animation finishes so the next queued action can play smoothly.
+    /// Called by LiveCodeEditorView when an edit finishes typing so the next
+    /// queued action plays without waiting out the rest of the edit's dwell.
+    /// Other surfaces (and file reads, which "finish" instantly) rely on the
+    /// dwell timer so they stay visible long enough to follow.
     func notifyAnimationFinished() {
+        guard case .editFile = currentAction?.payload else { return }
+        advance()
+    }
+
+    /// How long an action stays on screen at 1× before the next one plays.
+    /// Edits get a ceiling sized to their text; the editor usually ends them sooner.
+    static func dwellSeconds(for action: LiveAction) -> Double {
+        switch action.payload {
+        case .editFile(_, _, let diff, let edits, let written, _, _):
+            let chars = edits.reduce(0) { $0 + $1.new.count } + (written?.count ?? 0) + (diff?.count ?? 0) / 2
+            return min(7.0, 2.0 + Double(chars) / 300.0)
+        case .openFile: return 1.0
+        case .searchCode: return 1.1
+        case .runCommand(_, _, _, _, _, _, _, _, let isRunning): return isRunning ? 1.2 : 1.4
+        case .showImage, .showVisual: return 1.9
+        case .showBrowser, .openWeb: return 1.7
+        case .showDesktop: return 1.0
+        }
+    }
+
+    private func scheduleAdvance(after seconds: Double) {
+        advanceTask?.cancel()
+        isPresenting = true
+        let ns = UInt64(max(0.05, seconds) * 1_000_000_000)
+        advanceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled else { return }
+            self?.advance()
+        }
+    }
+
+    private func advance() {
+        advanceTask?.cancel()
+        advanceTask = nil
+        isPresenting = false
         guard isFollowing && !isPaused, !pendingQueue.isEmpty else { return }
-        let next = pendingQueue.removeFirst()
-        present(next)
+        present(pendingQueue.removeFirst())
     }
 
     // MARK: - Internal Queueing & Coalescing
@@ -993,12 +1070,19 @@ final class LiveActivityEngine {
         if jumpToEnd {
             playbackTick &+= 1
         }
+        scheduleAdvance(after: Self.dwellSeconds(for: action) / effectiveSpeedMultiplier)
     }
+
+    /// Called whenever an action becomes the visible one (live, queued,
+    /// caught-up or stepped to), so the owning desktop can move its pointer and
+    /// windows even while its tab is in the background.
+    @ObservationIgnored var onPresent: ((LiveAction) -> Void)? = nil
 
     private func applyPresentation(_ action: LiveAction) {
         currentAction = action
         activeSurface = action.surface
         playbackTick &+= 1
+        onPresent?(action)
     }
 
     private func recordSurfaceArtifacts(for action: LiveAction) {
@@ -1061,6 +1145,12 @@ final class LiveActivityEngine {
                 via: "visual"
             )
             appendImageItem(item)
+
+        case .openWeb(let url, let query, let tool):
+            if !webVisits.contains(where: { $0.id == action.id }) {
+                webVisits.append(LiveWebVisit(id: action.id, url: url, query: query, tool: tool, ts: action.ts))
+                if webVisits.count > maxWebVisits { webVisits.removeFirst(webVisits.count - maxWebVisits) }
+            }
 
         default:
             break

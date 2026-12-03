@@ -21,10 +21,10 @@ struct VirtualDesktopView: View {
         .task(id: tab.sessionId) {
             await seedTabHistoryIfNeeded()
         }
-        .onChange(of: tab.engine.currentAction?.id) { _, _ in
-            if tab.controlMode == .agent, let act = tab.engine.currentAction {
-                tab.choreographAgentAction(act)
-            }
+        // Pointer and window choreography is driven by the engine (onPresent),
+        // so background tabs keep following their agent too.
+        .onChange(of: tab.persistSignature) { _, _ in
+            app.desktopTabs.persist()
         }
     }
 
@@ -139,6 +139,9 @@ struct VirtualDesktopView: View {
 
             // Right: Agent Control vs Manual Control + Follow Agent + Speed + History + Chat shortcut
             HStack(spacing: 6) {
+                if let agent {
+                    AgentStatusBadge(agent: agent)
+                }
                 if tab.controlMode == .manual {
                     Button {
                         withAnimation(.snappy(duration: 0.22)) { tab.returnToAgentControl() }
@@ -277,12 +280,28 @@ struct VirtualDesktopView: View {
                         // Tapping bare wallpaper doesn't steal anything unexpectedly
                     }
 
-                // 2. Fullscreen app or multi-window workspace
+                // 2. Fullscreen app, compact single-app layout, or multi-window workspace
                 if let fsApp = tab.fullscreenApp {
                     DesktopAppContentView(kind: fsApp, tab: tab)
                         .frame(width: size.width, height: size.height)
                         .background(Theme.bg)
                         .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                } else if size.width < 700 {
+                    // Split View / Slide Over: too narrow for overlapping windows, so the
+                    // focused app fills the space above the dock (the dock still switches).
+                    let kind = tab.focusedApp ?? .chat
+                    VStack(spacing: 0) {
+                        DesktopAppContentView(kind: kind, tab: tab)
+                            .id(kind)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Theme.bg)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.horizontal, 6)
+                            .padding(.top, 6)
+                            .transition(.opacity)
+                        DesktopDockView(tab: tab, canvasSize: size, compact: true)
+                            .padding(.vertical, 6)
+                    }
                 } else {
                     ForEach(tab.openWindowsSorted) { win in
                         DesktopWindowChrome(
@@ -323,10 +342,8 @@ struct VirtualDesktopView: View {
     private func seedTabHistoryIfNeeded() async {
         guard tab.engine.history.isEmpty else { return }
         if let timeline = try? await app.client.get("/api/agents/\(tab.sessionId.pathSegment)/timeline", ["limit": "120"], as: [TimelineEvent].self) {
+            // Presenting the latest action opens its app through the engine's onPresent hook.
             tab.engine.seedSession(tab.sessionId, events: timeline, projects: app.projects, agentName: agent?.agentName)
-            if let last = tab.engine.currentAction, tab.controlMode == .agent {
-                tab.openApp(DesktopAppKind.forSurface(last.surface), userInitiated: false)
-            }
         }
     }
 }
@@ -340,17 +357,39 @@ private struct DesktopWindowChrome<Content: View>: View {
     let isFocused: Bool
     @ViewBuilder let content: () -> Content
 
-    @State private var dragStartRect: CGRect? = nil
-    @State private var resizeStartRect: CGRect? = nil
+    /// Live drag/resize deltas in points. The window's model rect is written
+    /// once when the gesture ends, so dragging re-renders only this window and
+    /// stays at display rate instead of invalidating the whole desktop per frame.
+    @GestureState private var dragDelta: CGSize = .zero
+    @GestureState private var resizeDelta: CGSize = .zero
+
+    private var usableHeight: CGFloat { max(canvasSize.height - 74, 240) }
 
     private var frameRect: CGRect {
-        let usableH = max(canvasSize.height - 74, 240)
-        return CGRect(
+        let usableH = usableHeight
+        let base = CGRect(
             x: window.normalizedRect.origin.x * canvasSize.width,
             y: window.normalizedRect.origin.y * usableH,
             width: max(300, window.normalizedRect.width * canvasSize.width),
             height: max(220, window.normalizedRect.height * usableH)
         )
+        return CGRect(
+            x: base.minX + dragDelta.width,
+            y: base.minY + dragDelta.height,
+            width: max(300, base.width + resizeDelta.width),
+            height: max(220, base.height + resizeDelta.height)
+        )
+    }
+
+    private func commit(move: CGSize = .zero, resize: CGSize = .zero) {
+        let w = max(canvasSize.width, 1), h = usableHeight
+        let r = window.normalizedRect
+        tab.updateWindowRect(window.id, to: CGRect(
+            x: r.origin.x + move.width / w,
+            y: r.origin.y + move.height / h,
+            width: r.width + resize.width / w,
+            height: r.height + resize.height / h
+        ), userInitiated: true)
     }
 
     var body: some View {
@@ -360,6 +399,18 @@ private struct DesktopWindowChrome<Content: View>: View {
             content()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
+                .overlay {
+                    // Click-to-focus like macOS: only a background window catches the
+                    // first tap. The focused window's content gets every touch directly
+                    // (terminal, web pages and editors keep their own gestures).
+                    if !isFocused {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.snappy(duration: 0.18)) { tab.focusWindow(window.id, userInitiated: true) }
+                            }
+                    }
+                }
         }
         .frame(width: rect.width, height: rect.height)
         .background(Theme.bg)
@@ -373,11 +424,6 @@ private struct DesktopWindowChrome<Content: View>: View {
             resizeHandle
         }
         .position(x: rect.midX, y: rect.midY)
-        .onTapGesture {
-            if !isFocused {
-                tab.focusWindow(window.id, userInitiated: true)
-            }
-        }
     }
 
     private var titleBar: some View {
@@ -426,24 +472,11 @@ private struct DesktopWindowChrome<Content: View>: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 2)
-                .onChanged { value in
-                    if dragStartRect == nil {
-                        dragStartRect = window.normalizedRect
-                        tab.focusWindow(window.id, userInitiated: true)
-                    }
-                    guard let start = dragStartRect else { return }
-                    let usableH = max(canvasSize.height - 74, 240)
-                    let dx = value.translation.width / max(canvasSize.width, 1)
-                    let dy = value.translation.height / usableH
-                    let next = CGRect(
-                        x: start.origin.x + dx,
-                        y: start.origin.y + dy,
-                        width: start.width,
-                        height: start.height
-                    )
-                    tab.updateWindowRect(window.id, to: next, userInitiated: true)
+                .updating($dragDelta) { value, state, _ in state = value.translation }
+                .onChanged { _ in
+                    if !isFocused { tab.focusWindow(window.id, userInitiated: true) }
                 }
-                .onEnded { _ in dragStartRect = nil }
+                .onEnded { value in commit(move: value.translation) }
         )
         .onTapGesture(count: 2) {
             withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
@@ -475,25 +508,13 @@ private struct DesktopWindowChrome<Content: View>: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 2)
-                    .onChanged { value in
-                        if resizeStartRect == nil {
-                            resizeStartRect = window.normalizedRect
-                            tab.focusWindow(window.id, userInitiated: true)
-                        }
-                        guard let start = resizeStartRect else { return }
-                        let usableH = max(canvasSize.height - 74, 240)
-                        let dw = value.translation.width / max(canvasSize.width, 1)
-                        let dh = value.translation.height / usableH
-                        let next = CGRect(
-                            x: start.origin.x,
-                            y: start.origin.y,
-                            width: start.width + dw,
-                            height: start.height + dh
-                        )
-                        tab.updateWindowRect(window.id, to: next, userInitiated: true)
+                    .updating($resizeDelta) { value, state, _ in state = value.translation }
+                    .onChanged { _ in
+                        if !isFocused { tab.focusWindow(window.id, userInitiated: true) }
                     }
-                    .onEnded { _ in resizeStartRect = nil }
+                    .onEnded { value in commit(resize: value.translation) }
             )
+            .accessibilityIdentifier("window.\(window.id.rawValue).resize")
     }
 }
 
@@ -503,16 +524,17 @@ private struct DesktopDockView: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
     let canvasSize: CGSize
+    var compact: Bool = false
 
     private var agent: Agent? { app.agent(tab.sessionId) }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: compact ? 6 : 10) {
             ForEach(DesktopAppKind.allCases) { kind in
                 dockIcon(kind)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, compact ? 8 : 14)
         .padding(.vertical, 8)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay {
@@ -537,7 +559,7 @@ private struct DesktopDockView: View {
 
         return Button {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                if isFocused {
+                if isFocused && !compact {
                     tab.minimizeApp(kind, userInitiated: true)
                 } else {
                     tab.openApp(kind, userInitiated: true)
@@ -548,10 +570,10 @@ private struct DesktopDockView: View {
                 ZStack(alignment: .topTrailing) {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(LinearGradient(colors: [colors.0, colors.1], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 44, height: 44)
+                        .frame(width: compact ? 34 : 44, height: compact ? 34 : 44)
                         .overlay {
                             Image(systemName: kind.icon)
-                                .font(.system(size: 19, weight: .semibold))
+                                .font(.system(size: compact ? 15 : 19, weight: .semibold))
                                 .foregroundStyle(.white)
                         }
                         .overlay {
@@ -702,6 +724,29 @@ private struct DesktopWallpaperView: View {
                 startRadius: 30,
                 endRadius: 620
             )
+
+            // Layered dunes give the desktop depth without competing with windows.
+            WallpaperDune(crest: 0.58, amplitude: 0.07, phase: 0.2)
+                .fill(LinearGradient(colors: [duneColor(dark: dark, layer: 0).opacity(dark ? 0.55 : 0.45), duneColor(dark: dark, layer: 0).opacity(0.0)], startPoint: .top, endPoint: .bottom))
+            WallpaperDune(crest: 0.70, amplitude: 0.05, phase: 1.4)
+                .fill(LinearGradient(colors: [duneColor(dark: dark, layer: 1).opacity(dark ? 0.75 : 0.55), duneColor(dark: dark, layer: 1).opacity(dark ? 0.35 : 0.2)], startPoint: .top, endPoint: .bottom))
+            WallpaperDune(crest: 0.82, amplitude: 0.04, phase: 2.6)
+                .fill(LinearGradient(colors: [duneColor(dark: dark, layer: 2).opacity(dark ? 0.9 : 0.6), duneColor(dark: dark, layer: 2).opacity(dark ? 0.7 : 0.4)], startPoint: .top, endPoint: .bottom))
+        }
+        .drawingGroup()
+    }
+
+    private func duneColor(dark: Bool, layer: Int) -> Color {
+        let k = Double(layer) * 0.04
+        switch wallpaper {
+        case .studioAurora:
+            return dark ? Color(red: 0.10 + k, green: 0.14 + k, blue: 0.28 + k) : Color(red: 0.62 - k, green: 0.70 - k, blue: 0.90 - k)
+        case .coastalGlass:
+            return dark ? Color(red: 0.05 + k, green: 0.20 + k, blue: 0.26 + k) : Color(red: 0.52 - k, green: 0.78 - k, blue: 0.84 - k)
+        case .emberStudio:
+            return dark ? Color(red: 0.26 + k, green: 0.12 + k, blue: 0.10 + k) : Color(red: 0.94 - k, green: 0.72 - k, blue: 0.60 - k)
+        case .monochromePro:
+            return dark ? Color(white: 0.16 + k) : Color(white: 0.80 - k)
         }
     }
 
@@ -742,5 +787,51 @@ private struct DesktopWallpaperView: View {
         case .emberStudio:   return Color(red: 0.86, green: 0.62, blue: 0.22).opacity(dark ? 0.18 : 0.14)
         case .monochromePro: return Color.black.opacity(dark ? 0.22 : 0.06)
         }
+    }
+}
+
+private struct WallpaperDune: Shape {
+    let crest: CGFloat      // relative height of the dune's mean line (0 = top)
+    let amplitude: CGFloat  // relative wave height
+    let phase: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let steps = 48
+        p.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+        for i in 0...steps {
+            let t = CGFloat(i) / CGFloat(steps)
+            let y = crest + amplitude * (sin(t * .pi * 1.6 + phase) * 0.7 + sin(t * .pi * 3.4 + phase * 1.7) * 0.3)
+            p.addLine(to: CGPoint(x: rect.minX + t * rect.width, y: rect.minY + y * rect.height))
+        }
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// "Agent working" / "Needs approval" / "Idle" for the tab's session.
+private struct AgentStatusBadge: View {
+    let agent: Agent
+
+    var body: some View {
+        let (label, color): (String, Color) = {
+            if agent.approval != nil { return ("Needs approval", Theme.yellow) }
+            if !agent.isLive { return ("Ended", Theme.textFaint) }
+            switch agent.status {
+            case "working": return ("Agent working", Theme.green)
+            case "approval": return ("Needs approval", Theme.yellow)
+            case "paused": return ("Paused", Theme.yellow)
+            default: return ("Idle", Theme.textDim)
+            }
+        }()
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Theme.textDim)
+                .lineLimit(1)
+        }
+        .accessibilityIdentifier("desktop.agent.status")
     }
 }

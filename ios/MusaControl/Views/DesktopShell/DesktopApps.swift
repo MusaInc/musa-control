@@ -292,86 +292,270 @@ private struct DesktopGitHubApp: View {
     }
 }
 
-// MARK: - 6. Browser App (Local Project Previews + Real Web Browsing)
+// MARK: - 6. Browser App (Real Browsing + Agent Navigations + Local Previews)
 
 private struct DesktopBrowserApp: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
 
-    @State private var mode: String = "preview" // "preview" | "web"
-    @State private var urlInput: String = "https://github.com"
-    @State private var loadedURL: URL? = URL(string: "https://github.com")
+    @State private var controller = PreviewController()
+    @State private var editing: String = ""
+    @FocusState private var addressFocused: Bool
 
+    private var browser: DesktopBrowserState { tab.browser }
+    private var agentName: String { app.agent(tab.sessionId)?.agentName ?? "The agent" }
     private var projectId: String {
         tab.projectId ?? app.agent(tab.sessionId)?.project ?? app.activeProjectId ?? ""
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Picker("Source", selection: $mode) {
-                    Text("Local Preview").tag("preview")
-                    Text("Web").tag("web")
+            toolbar
+            if let held = browser.heldAgentURL {
+                notice(icon: "hand.raised.fill", tint: Theme.yellow,
+                       text: "\(agentName) opened a link that looks single-use (it carries a code or token), so it was not reopened here.",
+                       action: "Open anyway") {
+                    tab.takeManualControl()
+                    browser.open(held, by: .user)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 190)
+                .accessibilityIdentifier("browser.held")
+            }
+            if case .agent = browser.source, !browser.showingPreview {
+                notice(icon: "safari", tint: Theme.accent,
+                       text: "Opened by \(agentName) · reloaded on this \(Device.name) from the agent's own navigation",
+                       action: nil, perform: nil)
+                    .accessibilityIdentifier("browser.agentSource")
+            }
+            if let e = controller.error, !browser.showingPreview {
+                Text(e).font(Theme.caption).foregroundStyle(Theme.red).padding(.horizontal, 10).padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            content
+        }
+        .background(Theme.bg)
+        .onAppear { editing = browser.address }
+        .onChange(of: browser.address) { _, next in if !addressFocused { editing = next } }
+        .onChange(of: controller.currentURL) { _, next in
+            guard !addressFocused, let next else { return }
+            editing = Self.display(next)
+        }
+    }
 
-                if mode == "web" {
-                    TextField("Enter https:// URL…", text: $urlInput)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .onSubmit { navigateWeb() }
-                    Button("Go") { navigateWeb() }
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                        .buttonStyle(.plain)
-                } else {
-                    Spacer()
+    private var toolbar: some View {
+        HStack(spacing: 6) {
+            IconButton(systemName: "chevron.left", help: "Back", tint: controller.canGoBack ? Theme.textDim : Theme.textFaint.opacity(0.4)) {
+                tab.takeManualControl(); controller.goBack()
+            }
+            .disabled(!controller.canGoBack || browser.showingPreview)
+            IconButton(systemName: "chevron.right", help: "Forward", tint: controller.canGoForward ? Theme.textDim : Theme.textFaint.opacity(0.4)) {
+                tab.takeManualControl(); controller.goForward()
+            }
+            .disabled(!controller.canGoForward || browser.showingPreview)
+            IconButton(systemName: controller.loading ? "xmark" : "arrow.clockwise", help: controller.loading ? "Stop" : "Reload (⌘R)") {
+                if controller.loading { controller.webView?.stopLoading() } else { controller.reload() }
+            }
+            .keyboardShortcut("r", modifiers: .command)
+
+            HStack(spacing: 6) {
+                Image(systemName: browser.url?.scheme == "https" ? "lock.fill" : "globe")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.textFaint)
+                TextField("Search or enter address", text: $editing)
+                    .font(.system(size: 12.5))
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.webSearch)
+                    .submitLabel(.go)
+                    .focused($addressFocused)
+                    .onSubmit { go(editing) }
+                    .accessibilityIdentifier("browser.address")
+                if controller.loading {
+                    ProgressView().controlSize(.mini)
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 38)
-            .background(Theme.surface)
-            .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+            .frame(height: 28)
+            .background(Theme.bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(addressFocused ? Theme.accent.opacity(0.6) : Theme.line, lineWidth: 1))
 
-            if mode == "web" {
-                if let url = loadedURL {
-                    SimpleDesktopWebView(url: url)
-                } else {
-                    EmptyNote(icon: "globe", text: "Enter a URL to browse")
+            Menu {
+                if !tab.engine.webVisits.isEmpty {
+                    Section("Opened by \(agentName)") {
+                        ForEach(tab.engine.webVisits.reversed()) { v in
+                            if let u = v.url {
+                                Button { tab.takeManualControl(); browser.open(u, by: .user) } label: {
+                                    Label(Self.shortURL(u), systemImage: "safari")
+                                }
+                            } else if let q = v.query {
+                                Button { tab.takeManualControl(); go(q) } label: {
+                                    Label("Search: \(q)", systemImage: "magnifyingglass")
+                                }
+                            }
+                        }
+                    }
                 }
-            } else if !projectId.isEmpty {
-                PreviewPanel(projectId: projectId)
-            } else {
-                EmptyNote(icon: "safari", text: "Local Previews", detail: "Running dev servers in this tab's project appear here automatically.")
+                if !projectId.isEmpty {
+                    Button { tab.takeManualControl(); browser.showingPreview = true } label: {
+                        Label("Project previews (dev servers)", systemImage: "play.rectangle")
+                    }
+                }
+                if let u = controller.currentURL, u.scheme == "https" || u.scheme == "http" {
+                    ShareLink(item: u) { Label("Share page", systemImage: "square.and.arrow.up") }
+                }
+            } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.textDim)
+                    .frame(width: 28, height: 28)
             }
+            .accessibilityIdentifier("browser.history")
         }
-        .background(Theme.bg)
+        .padding(.horizontal, 8)
+        .frame(height: 40)
+        .background(Theme.surface)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
     }
 
-    private func navigateWeb() {
-        let trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
-        if let u = URL(string: normalized) {
-            loadedURL = u
+    @ViewBuilder
+    private var content: some View {
+        if browser.showingPreview && !projectId.isEmpty {
+            PreviewPanel(projectId: projectId)
+        } else if let url = browser.url {
+            DesktopWebView(url: url, token: browser.loadToken, controller: controller)
+        } else {
+            startPage
         }
+    }
+
+    private var startPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Browser")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(Theme.text)
+                Text("Pages \(agentName) fetches or navigates to appear here automatically. You can also browse documentation, sites and this project's running dev servers.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textDim)
+                if !projectId.isEmpty {
+                    Button {
+                        tab.takeManualControl(); browser.showingPreview = true
+                    } label: {
+                        Label("Open project preview", systemImage: "play.rectangle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
+                    .accessibilityIdentifier("browser.preview")
+                }
+                if !tab.engine.webVisits.isEmpty {
+                    Text("OPENED BY \(agentName.uppercased())")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Theme.textFaint)
+                        .padding(.top, 6)
+                    ForEach(tab.engine.webVisits.reversed()) { v in
+                        Button {
+                            tab.takeManualControl()
+                            if let u = v.url { browser.open(u, by: .user) } else if let q = v.query { go(q) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: v.url != nil ? "safari" : "magnifyingglass")
+                                    .foregroundStyle(Theme.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(v.url.map(Self.shortURL) ?? v.query ?? "")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(Theme.text)
+                                        .lineLimit(1)
+                                    Text("\(v.tool) · \(Fmt.time(v.ts))")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(Theme.textFaint)
+                                }
+                                Spacer()
+                            }
+                            .padding(10)
+                            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 620, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func notice(icon: String, tint: Color, text: String, action: String?, perform: (() -> Void)?) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 11)).foregroundStyle(tint)
+            Text(text).font(.system(size: 11.5)).foregroundStyle(Theme.textDim).lineLimit(2)
+            Spacer(minLength: 6)
+            if let action, let perform {
+                Button(action, action: perform)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(tint.opacity(0.10))
+        .overlay(alignment: .bottom) { Rectangle().fill(tint.opacity(0.25)).frame(height: 1) }
+    }
+
+    private func go(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        tab.takeManualControl()
+        addressFocused = false
+        browser.open(text, by: .user)
+    }
+
+    /// mcpreview://5173/path is shown as the address the agent used: localhost:5173/path.
+    static func display(_ url: URL) -> String {
+        guard url.scheme == "mcpreview", let port = url.host else { return url.absoluteString }
+        var out = "http://localhost:\(port)\(url.path.isEmpty ? "/" : url.path)"
+        if let q = url.query { out += "?\(q)" }
+        return out
+    }
+
+    static func shortURL(_ raw: String) -> String {
+        guard let u = URL(string: raw), let host = u.host else { return raw }
+        let path = u.path == "/" ? "" : u.path
+        return host + path
     }
 }
 
-private struct SimpleDesktopWebView: UIViewRepresentable {
+/// A WKWebView that loads only on explicit navigations (`token` changes), so
+/// in-page navigation, back/forward and SwiftUI re-renders never reset the page.
+/// Local dev servers load through the gateway's authenticated mcpreview proxy.
+private struct DesktopWebView: UIViewRepresentable {
+    @Environment(AppModel.self) private var app
     let url: URL
+    let token: Int
+    let controller: PreviewController
+
+    final class Coordinator { var token: Int = .min }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> WKWebView {
-        let wv = WKWebView()
-        wv.load(URLRequest(url: url))
-        return wv
+        let cfg = WKWebViewConfiguration()
+        cfg.setURLSchemeHandler(PreviewSchemeHandler(client: app.client), forURLScheme: "mcpreview")
+        cfg.allowsInlineMediaPlayback = true
+        let w = WKWebView(frame: .zero, configuration: cfg)
+        w.navigationDelegate = controller
+        w.allowsBackForwardNavigationGestures = true
+        w.isInspectable = true
+        controller.webView = w
+        context.coordinator.token = token
+        w.load(URLRequest(url: url))
+        return w
     }
-    func updateUIView(_ uiView: WKWebView, context: Context) {
-        if uiView.url != url {
-            uiView.load(URLRequest(url: url))
-        }
+
+    func updateUIView(_ w: WKWebView, context: Context) {
+        guard context.coordinator.token != token else { return }
+        context.coordinator.token = token
+        w.load(URLRequest(url: url))
     }
 }
 

@@ -57,7 +57,12 @@ async function setupServer() {
     const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
     rl.on("line", (line) => {
       const m = JSON.parse(line);
-      if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { serverInfo: { name: "codex" } } });
+      if (m.method === "initialize") {
+        // A dev server the agent backgrounds: its shell exits at once, so the
+        // sleep reparents out of the agent's process tree (like nohup ... &).
+        require("node:child_process").execSync("sh -c 'sleep 300 >/dev/null 2>&1 & echo $! > " + ${JSON.stringify(path.join(tmp, "orphan.pid"))} + "'");
+        send({ jsonrpc: "2.0", id: m.id, result: { serverInfo: { name: "codex" } } });
+      }
       else if (m.method === "thread/start") send({ jsonrpc: "2.0", id: m.id, result: { thread: { id: "thr_demo_1" } } });
       else if (m.method === "turn/start") {
         send({ jsonrpc: "2.0", id: m.id, result: { turn: { id: "turn_1" } } });
@@ -226,6 +231,13 @@ test("structured Codex app-server and Antigravity ACP runners handle approvals a
     assert.equal(cxEnd.status, 200);
     assert.equal(cxEnd.body.terminated, true);
     assert.equal(cxEnd.body.verified, true);
+    if (process.platform === "linux") {
+      const orphan = Number(fs.readFileSync(path.join(tmp, "orphan.pid"), "utf8"));
+      let alive = true;
+      try { process.kill(orphan, 0); } catch { alive = false; }
+      if (alive) try { process.kill(orphan, "SIGKILL"); } catch {}
+      assert.equal(alive, false, "a child that left the process tree is still running after the session ended");
+    }
     // Ending an already-stopped session cleanly confirms no process remains
     const cxEndAgain = await api("POST", `/api/agents/${encodeURIComponent(cxKey)}/end`, { confirm: true });
     assert.equal(cxEndAgain.status, 200);

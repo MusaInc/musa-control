@@ -403,3 +403,114 @@ final class MachineTests: XCTestCase {
     }
 
 }
+
+final class DesktopPlaybackTests: XCTestCase {
+    private func ev(_ id: Int, _ kind: String, _ detail: [String: JSONValue]) -> TimelineEvent {
+        TimelineEvent(id: id, ts: Double(id), kind: kind, project: "demo", session: "claude:1", title: "t\(id)", detail: .object(detail), notify: 0)
+    }
+
+    /// Regression: the queue used to advance only when the code editor finished
+    /// an animation, so a burst behind a terminal action stalled the desktop.
+    @MainActor
+    func testQueuedActionsDrainWithoutTheCodeEditor() async throws {
+        let e = LiveActivityEngine()
+        e.activeSessionId = "claude:1"
+        e.speed = .fast
+        e.ingest(ev(1, "agent.command", ["command": .string("npm test")]))
+        e.ingest(ev(2, "agent.image", ["path": .string("/tmp/a.png")]))
+        e.ingest(ev(3, "agent.read", ["path": .string("/repo/a.swift")]))
+        XCTAssertEqual(e.currentAction?.id, "1")
+        XCTAssertEqual(e.queuedCount, 2)
+        XCTAssertGreaterThan(e.effectiveSpeedMultiplier, e.speed.multiplier)
+        try await Task.sleep(nanoseconds: 4_000_000_000)
+        XCTAssertEqual(e.queuedCount, 0)
+        XCTAssertEqual(e.currentAction?.id, "3")
+    }
+
+    @MainActor
+    func testManualControlQueuesAndFollowAgentCatchesUp() {
+        let e = LiveActivityEngine()
+        e.activeSessionId = "claude:1"
+        e.ingest(ev(1, "agent.read", ["path": .string("/repo/a.swift")]))
+        e.pauseFollowing()
+        e.ingest(ev(2, "agent.command", ["command": .string("git status")]))
+        e.ingest(ev(3, "agent.edit", ["path": .string("/repo/a.swift"), "edits": .array([.object(["old": .string("a"), "new": .string("b")])])]))
+        XCTAssertEqual(e.currentAction?.id, "1", "manual control must not move the desktop")
+        e.catchUpInstantly()
+        XCTAssertEqual(e.currentAction?.id, "3")
+        XCTAssertEqual(e.queuedCount, 0)
+        // An edit that finishes typing hands over to the next action; a read does not cut its own dwell short.
+        e.ingest(ev(4, "agent.read", ["path": .string("/repo/b.swift")]))
+        e.notifyAnimationFinished()
+        XCTAssertEqual(e.currentAction?.id, "4")
+        e.ingest(ev(5, "agent.read", ["path": .string("/repo/c.swift")]))
+        e.notifyAnimationFinished()
+        XCTAssertEqual(e.currentAction?.id, "4")
+    }
+
+    func testAgentWebNavigationsMapToTheBrowser() {
+        let fetch = LiveActivityInterpreter.interpret(ev(1, "agent.tool", ["tool": .string("WebFetch"), "follow": .object(["view": .string("web"), "url": .string("https://developer.apple.com/documentation")])]))
+        XCTAssertEqual(fetch?.surface, .browser)
+        XCTAssertEqual(fetch?.payload, .openWeb(url: "https://developer.apple.com/documentation", query: nil, tool: "WebFetch"))
+        let search = LiveActivityInterpreter.interpret(ev(2, "agent.tool", ["tool": .string("webSearch"), "follow": .object(["view": .string("web"), "query": .string("swiftui")])]))
+        XCTAssertEqual(search?.surface, .browser, "a web search is not a code search")
+        // No URL, no query: nothing is invented.
+        XCTAssertNil(LiveActivityInterpreter.interpret(ev(3, "agent.tool", ["tool": .string("WebFetch"), "follow": .object(["view": .string("web")])])))
+    }
+
+    @MainActor
+    func testBrowserResolvesLocalServersAndHoldsSingleUseLinks() {
+        XCTAssertEqual(DesktopBrowserState.resolve("http://localhost:5173/app?x=1")?.absoluteString, "mcpreview://5173/app?x=1")
+        XCTAssertEqual(DesktopBrowserState.resolve("example.com")?.absoluteString, "https://example.com")
+        XCTAssertEqual(DesktopBrowserState.resolve("swift concurrency")?.host, "duckduckgo.com")
+        XCTAssertNil(DesktopBrowserState.resolve("file:///etc/hosts"))
+        XCTAssertTrue(DesktopBrowserState.isSafeToReopen("https://docs.swift.org/guide?lang=en"))
+        XCTAssertFalse(DesktopBrowserState.isSafeToReopen("https://example.com/verify?token=abc"))
+        XCTAssertFalse(DesktopBrowserState.isSafeToReopen("https://example.com/cb?code=1&state=2"))
+
+        let b = DesktopBrowserState()
+        b.showAgentVisit(id: "a1", url: "https://example.com/login?otp=123")
+        XCTAssertNil(b.url)
+        XCTAssertEqual(b.heldAgentURL, "https://example.com/login?otp=123")
+        b.showAgentVisit(id: "a2", url: "https://docs.swift.org/")
+        XCTAssertEqual(b.url?.absoluteString, "https://docs.swift.org/")
+        XCTAssertEqual(b.source, .agent("a2"))
+        XCTAssertNil(b.heldAgentURL)
+    }
+
+    @MainActor
+    func testTabLayoutsPersistAcrossLaunches() throws {
+        let key = "desktop.tabs.test.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        let agentsJSON = """
+        [{"id":"claude:a","agent":"claude","agentName":"Claude","title":"A","status":"idle","statusText":"","lastActivity":0,"controllable":true},
+         {"id":"codex:b","agent":"codex","agentName":"Codex","title":"B","status":"idle","statusText":"","lastActivity":0,"controllable":true}]
+        """
+        let agents = try JSONDecoder().decode([Agent].self, from: Data(agentsJSON.utf8))
+
+        let first = DesktopTabStore()
+        first.persistKey = key
+        let a = first.openOrSelectTab(for: agents[0])
+        let b = first.openOrSelectTab(for: agents[1])
+        a.openApp(.terminal, userInitiated: true)
+        a.updateWindowRect(.terminal, to: CGRect(x: 0.1, y: 0.2, width: 0.5, height: 0.4), userInitiated: true)
+        a.wallpaper = .emberStudio
+        first.renameTab(b.id, to: "Release")
+        first.moveTab(from: 1, to: 0)
+        first.selectTab(a.id)
+
+        let second = DesktopTabStore()
+        second.persistKey = key
+        second.bootstrapIfNeeded(from: agents)
+        XCTAssertEqual(second.tabs.map(\.id), ["codex:b", "claude:a"])
+        XCTAssertEqual(second.activeTab?.id, "claude:a")
+        let restored = try XCTUnwrap(second.tab(for: "claude:a"))
+        XCTAssertEqual(restored.wallpaper, .emberStudio)
+        XCTAssertEqual(restored.windows[.terminal]?.isOpen, true)
+        XCTAssertEqual(restored.windows[.terminal]?.normalizedRect.origin.x ?? 0, 0.1, accuracy: 0.001)
+        XCTAssertEqual(second.tab(for: "codex:b")?.customTitle, "Release")
+        XCTAssertTrue(restored.isVisible)
+        XCTAssertFalse(second.tab(for: "codex:b")?.isVisible ?? true)
+    }
+}
+

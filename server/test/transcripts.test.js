@@ -79,3 +79,19 @@ test("images preserve shell working directories, hidden paths, spaces and provid
   assert.deepEqual(gemini.map((event) => event.detail.path), ["~/.cache/ws-final/jt.jpg", ".hidden/a.avif"]);
   assert.equal(gemini[1].detail.cwd, "/workspace/Game/out");
 });
+
+test("transcripts: web fetches and browser navigations carry the real URL for the Browser app", () => {
+  const line = (name, input) => JSON.stringify({
+    type: "assistant", uuid: `u-${name}`, timestamp: "2026-12-03T12:00:00Z",
+    message: { content: [{ type: "tool_use", id: `t-${name}`, name, input }] },
+  });
+  const fetch = parseClaudeLine(line("WebFetch", { url: "https://developer.apple.com/documentation/swiftui", prompt: "summarise" }), {});
+  assert.deepEqual(fetch[0].follow, { view: "web", url: "https://developer.apple.com/documentation/swiftui" });
+  const nav = parseClaudeLine(line("mcp__playwright__browser_navigate", { url: "http://localhost:5173/" }), {});
+  assert.deepEqual(nav[0].follow, { view: "web", url: "http://localhost:5173/" });
+  const search = parseClaudeLine(line("WebSearch", { query: "swiftui window drag performance" }), {});
+  assert.deepEqual(search[0].follow, { view: "web", query: "swiftui window drag performance" });
+  // Browser tools without a URL still go to the remote desktop; non-http URLs are never shown.
+  assert.equal(parseClaudeLine(line("mcp__playwright__browser_click", { element: "Submit" }), {})[0].follow.view, "vnc");
+  assert.equal(parseClaudeLine(line("SomeTool", { url: "file:///etc/passwd" }), {})[0].follow.view, "activity");
+});

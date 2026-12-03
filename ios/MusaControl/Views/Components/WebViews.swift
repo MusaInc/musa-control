@@ -69,6 +69,7 @@ final class PreviewController: NSObject, WKScriptMessageHandler, WKNavigationDel
     var canGoBack = false
     var canGoForward = false
     var title = ""
+    var currentURL: URL?
     var error: String?
     @ObservationIgnored weak var webView: WKWebView?
 
@@ -79,8 +80,12 @@ final class PreviewController: NSObject, WKScriptMessageHandler, WKNavigationDel
     func goBack() { webView?.goBack() }
     func goForward() { webView?.goForward() }
     func webView(_ w: WKWebView, didStartProvisionalNavigation n: WKNavigation!) { loading = true; error = nil }
+    func webView(_ w: WKWebView, didCommit n: WKNavigation!) {
+        currentURL = w.url
+        canGoBack = w.canGoBack; canGoForward = w.canGoForward
+    }
     func webView(_ w: WKWebView, didFinish n: WKNavigation!) {
-        loading = false; title = w.title ?? ""
+        loading = false; title = w.title ?? ""; currentURL = w.url
         canGoBack = w.canGoBack; canGoForward = w.canGoForward
     }
     func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { loading = false; error = e.localizedDescription }

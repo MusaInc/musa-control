@@ -36,6 +36,25 @@
 }
 },
 {
+"after": 1.6,
+"event": {
+"ts": 0,
+"kind": "agent.tool",
+"project": "neverstop",
+"session": "claude:sample-6",
+"title": "WebFetch https://docs.godotengine.org/en/stable/",
+"detail": {
+"agent": "claude",
+"tool": "WebFetch",
+"follow": {
+"view": "web",
+"url": "https://docs.godotengine.org/en/stable/"
+}
+},
+"notify": 0
+}
+},
+{
 "after": 1.4,
 "event": {
 "ts": 0,

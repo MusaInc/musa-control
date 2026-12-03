@@ -8,6 +8,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { commandImageEvents, imageEvents, imagePathsIn, localImagePath } from "./image-paths.js";
+import { webFollow } from "./web-follow.js";
 
 const TEST_CMD = /\b(npm (run )?test|pnpm test|yarn test|pytest|jest|vitest|playwright test|go test|cargo test|swift test|xcodebuild test|run_tests\.gd|node --test|npm run check|ctest)\b/;
 const PREVIEW_CMD = /\b(http\.server|npm run (dev|start|preview|serve)|vite( |$)|next dev|serve -|python3? -m http|live-server|godot .*--export.*web)\b/;
@@ -105,7 +106,7 @@ export function parseClaudeLine(line, state = {}) {
           out.push({ kind: "agent.tool", key, ts, persist: !["Grep", "Glob", "LS", "ToolSearch"].includes(name),
             title: `${name}${inp.description ? ": " + short(inp.description, 100) : inp.pattern ? " " + short(inp.pattern, 80) : inp.url ? " " + short(inp.url, 100) : ""}`,
             detail: { tool: name, ...(query ? { query } : {}), ...(searchPath ? { path: searchPath } : {}), input: short(JSON.stringify(inp), 600) },
-            follow: browser ? { view: "vnc" } : isSearch ? { view: "search", query: query || "", ...(searchPath ? { path: searchPath } : {}) } : { view: "activity" } });
+            follow: webFollow(name, inp) || (browser ? { view: "vnc" } : isSearch ? { view: "search", query: query || "", ...(searchPath ? { path: searchPath } : {}) } : { view: "activity" }) });
         }
       }
     }
@@ -194,7 +195,7 @@ export function parseCodexLine(line, state = {}) {
     }
     case "McpToolCall": {
       const name = `${it.server || "mcp"}.${it.tool || "tool"}`;
-      out.push({ kind: "agent.tool", key, ts, title: `${name}`, detail: { tool: name, input: short(JSON.stringify(it.arguments || {}), 600) }, follow: BROWSER_TOOL.test(name) ? { view: "vnc" } : { view: "activity" } });
+      out.push({ kind: "agent.tool", key, ts, title: `${name}`, detail: { tool: name, input: short(JSON.stringify(it.arguments || {}), 600) }, follow: webFollow(name, it.arguments) || (BROWSER_TOOL.test(name) ? { view: "vnc" } : { view: "activity" }) });
       break;
     }
     case "Extension": {
@@ -276,7 +277,7 @@ export function parseGeminiLine(line, state = {}) {
       const searchPath = isSearch ? (args.path || args.dir_path || args.search_path || null) : null;
       out.push({ kind: "agent.tool", key: k, ts, persist: !/^(read_file|list_directory|glob|search_file_content|grep_search|read_many_files)$/.test(tc.name), title: `${tc.displayName || tc.name}${args.file_path ? ` ${String(args.file_path).split("/").pop()}` : args.pattern ? ` ${short(args.pattern, 60)}` : ""}`,
         detail: { tool: tc.name, ...(query ? { query } : {}), ...(searchPath ? { path: searchPath } : {}), input: short(JSON.stringify(args), 600), failed },
-        follow: BROWSER_TOOL.test(tc.name) ? { view: "vnc" } : isSearch ? { view: "search", query: query || "", ...(searchPath ? { path: searchPath } : {}) } : { view: "activity" } });
+        follow: webFollow(tc.name, args) || (BROWSER_TOOL.test(tc.name) ? { view: "vnc" } : isSearch ? { view: "search", query: query || "", ...(searchPath ? { path: searchPath } : {}) } : { view: "activity" }) });
     }
   }
   const t = geminiText(e.content);

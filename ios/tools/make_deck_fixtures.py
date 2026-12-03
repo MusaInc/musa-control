@@ -300,6 +300,8 @@ live = [
                   "diff": diff(20, [], pm[20:], ctx_before=[pm[19]]),
                   "follow": {"view": "diff", "path": f"{NEVER}/src/ui/pause_menu.gd"}})),
     step(1.0, ev(0, "agent.read", S6, P6, "Reading test_pacing.gd", {"path": f"{NEVER}/tests/test_pacing.gd"})),
+    step(1.6, ev(0, "agent.tool", S6, P6, "WebFetch https://docs.godotengine.org/en/stable/",
+                 {"tool": "WebFetch", "follow": {"view": "web", "url": "https://docs.godotengine.org/en/stable/"}})),
     step(1.4, ev(0, "agent.edit", S5, P5, "Edited Fallback.tsx",
                  {"path": fb_path, "change": "update", "diff": fb_fix, "follow": {"view": "diff", "path": fb_path}})),
     step(2.2, ev(0, "agent.command", S2, P2, "$ godot --headless --check-only src/ui/pause_menu.gd",

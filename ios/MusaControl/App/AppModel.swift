@@ -182,6 +182,7 @@ final class AppModel {
         if !fx {
             focusedAgent = UserDefaults.standard.string(forKey: MachineStore.scoped("focusedAgent", active?.id))
             filesProject = UserDefaults.standard.string(forKey: MachineStore.scoped("filesProject", active?.id))
+            desktopTabs.persistKey = MachineStore.scoped("desktop.tabs.v1", active?.id)
             if let raw = UserDefaults.standard.string(forKey: "nav.section"), let saved = AppSection(rawValue: raw) { section = saved }
         }
         if fx, let i = args.firstIndex(of: "-project"), i + 1 < args.count { workspace.open(project: args[i + 1]); filesProject = args[i + 1] }
@@ -271,6 +272,7 @@ final class AppModel {
         streamingText = [:]; streamingThinking = [:]; streamingCommandOutput = [:]
         splitTool = nil; agentContextDrafts = [:]
         desktopTabs.reset()
+        if !fixtures { desktopTabs.persistKey = MachineStore.scoped("desktop.tabs.v1", m.id) }
         desktop.teardown()
         chatBrowser.clearBinding()
         workspace.open(project: nil); filesProject = nil

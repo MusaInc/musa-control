@@ -66,6 +66,57 @@ final class MusaControlUITests: XCTestCase {
         }
     }
 
+    /// The full desktop loop: tabs switch independently, a dock click takes Manual
+    /// Control, Follow Agent hands control back, the browser navigates, windows
+    /// move and resize, and the agent's (fixture) activity keeps animating.
+    func testDesktopWorkflow() {
+        let app = launch()
+        XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 10))
+        XCTAssertTrue(el(app, "desktop.agent.status").waitForExistence(timeout: 10), "agent status in the menu bar")
+        sleep(4) // let the fixture replay drive the pointer and windows
+        snap(app, "workflow-1-agent-control")
+
+        // Switch between agent tabs (each keeps its own desktop).
+        let tabs = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'tab.' AND NOT identifier IN {'tab.new', 'tab.more'}"))
+        if tabs.count > 1 {
+            tabs.element(boundBy: 1).tap(); sleep(2)
+            snap(app, "workflow-2-second-tab")
+            tabs.element(boundBy: 0).tap(); sleep(1)
+        }
+
+        // A dock click is a manual takeover; Follow Agent returns control.
+        el(app, "dock.terminal").tap(); sleep(1)
+        XCTAssertTrue(el(app, "desktop.follow.agent").waitForExistence(timeout: 5), "manual control shows Follow Agent")
+        snap(app, "workflow-3-manual-terminal")
+        el(app, "desktop.follow.agent").tap(); sleep(1)
+        XCTAssertTrue(el(app, "desktop.agent.control").waitForExistence(timeout: 5), "back under agent control")
+
+        // Browser: type an address with the keyboard and load it.
+        el(app, "dock.browser").tap(); sleep(1)
+        let address = el(app, "browser.address")
+        if address.waitForExistence(timeout: 5) {
+            address.tap()
+            address.typeText("https://www.swift.org\n")
+            XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 15), "page loads in the desktop browser")
+            sleep(3)
+            snap(app, "workflow-4-browser")
+        }
+
+        // Resize the focused window from its corner handle.
+        let handle = el(app, "window.browser.resize")
+        if handle.waitForExistence(timeout: 3) {
+            let start = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: -120, dy: -60)))
+            sleep(1)
+            snap(app, "workflow-5-resized")
+        }
+
+        // Back to following: the fixture agent keeps working on the desktop.
+        if el(app, "desktop.follow.agent").exists { el(app, "desktop.follow.agent").tap() }
+        sleep(6)
+        snap(app, "workflow-6-following-again")
+    }
+
     /// Physical keyboard navigation: ⌘T opens new desktop tab sheet, ⌘K opens quick switcher.
     func testKeyboardShortcuts() {
         let app = launch()

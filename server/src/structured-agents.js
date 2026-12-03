@@ -20,6 +20,7 @@ import readline from "node:readline";
 import { unifiedDiff } from "./diff.js";
 
 import { commandImageEvents, imageEvents, imagePathsIn, localImagePath } from "./image-paths.js";
+import { webFollow } from "./web-follow.js";
 
 const GIT_CMD_RE = /^\s*(?:git\s+(?:status|diff|add|commit|push|pull|fetch|checkout|switch|branch|merge|rebase|stash|tag|reset|log|cherry-pick)\b[^\n]*)/i;
 const TEST_CMD_RE = /\b(?:pytest|jest|vitest|mocha|cargo\s+test|go\s+test|npm\s+(?:run\s+)?test|pnpm\s+test|yarn\s+test|node\s+--test|swift\s+test|xcodebuild\s+test|godot[^\n]*--test)\b/i;
@@ -474,7 +475,7 @@ export class ClaudeStructuredRunner {
         key: `tu:${b.id}`,
         title: `${name}${inp.file_path ? ` ${path.basename(inp.file_path)}` : inp.pattern ? ` ${inp.pattern}` : ""}`,
         detail: { tool: name, path: inp.file_path || inp.path || null, input: clip(JSON.stringify(inp), 2000), toolUseId: b.id },
-        follow: browser ? { view: "vnc" } : { view: "activity" },
+        follow: webFollow(name, inp) || (browser ? { view: "vnc" } : { view: "activity" }),
       });
     }
   }
@@ -803,7 +804,7 @@ export class CodexStructuredRunner {
         key: `tool:${it.id || ++this.seq}`,
         title: it.tool || it.name || it.query || it.type,
         detail: { tool: toolName, query: it.query || null, result: clip(JSON.stringify(it.result || ""), 2000) },
-        follow: isSearch ? { view: "search", query: it.query || "" } : BROWSER_TOOL_RE.test(toolName) ? { view: "vnc" } : { view: "activity" },
+        follow: webFollow(isSearch ? "web_search" : toolName, isSearch ? { query: it.query } : (it.arguments || it.input)) || (BROWSER_TOOL_RE.test(toolName) ? { view: "vnc" } : { view: "activity" }),
       });
     }
   }

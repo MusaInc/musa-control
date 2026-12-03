@@ -58,14 +58,14 @@ enum DesktopAppKind: String, CaseIterable, Identifiable, Hashable, Codable {
     /// so multiple applications open cleanly without piling directly on top of each other.
     var defaultNormalizedRect: CGRect {
         switch self {
-        case .code:          return CGRect(x: 0.03, y: 0.04, width: 0.62, height: 0.84)
-        case .chat:          return CGRect(x: 0.66, y: 0.04, width: 0.31, height: 0.84)
-        case .terminal:      return CGRect(x: 0.06, y: 0.14, width: 0.58, height: 0.72)
-        case .files:         return CGRect(x: 0.04, y: 0.06, width: 0.58, height: 0.78)
-        case .photos:        return CGRect(x: 0.10, y: 0.07, width: 0.62, height: 0.78)
-        case .github:        return CGRect(x: 0.08, y: 0.06, width: 0.60, height: 0.80)
-        case .browser:       return CGRect(x: 0.07, y: 0.05, width: 0.64, height: 0.82)
-        case .remoteDesktop: return CGRect(x: 0.05, y: 0.05, width: 0.68, height: 0.82)
+        case .chat:          return CGRect(x: 0.015, y: 0.03, width: 0.285, height: 0.90)
+        case .code:          return CGRect(x: 0.315, y: 0.03, width: 0.67, height: 0.60)
+        case .terminal:      return CGRect(x: 0.40, y: 0.645, width: 0.585, height: 0.31)
+        case .files:         return CGRect(x: 0.33, y: 0.05, width: 0.62, height: 0.78)
+        case .photos:        return CGRect(x: 0.34, y: 0.04, width: 0.64, height: 0.84)
+        case .github:        return CGRect(x: 0.32, y: 0.06, width: 0.64, height: 0.82)
+        case .browser:       return CGRect(x: 0.33, y: 0.035, width: 0.65, height: 0.88)
+        case .remoteDesktop: return CGRect(x: 0.31, y: 0.04, width: 0.67, height: 0.86)
         }
     }
 
@@ -106,7 +106,7 @@ enum DesktopControlMode: String, Equatable {
 
 // MARK: - Window & Virtual Mouse State
 
-struct DesktopWindowState: Identifiable, Equatable {
+struct DesktopWindowState: Identifiable, Equatable, Codable {
     let id: DesktopAppKind
     var normalizedRect: CGRect
     var savedRectBeforeMaximize: CGRect? = nil
@@ -122,6 +122,91 @@ struct VirtualMouseState: Equatable {
     var isClicking: Bool = false
     var clickCount: Int = 0
     var statusTag: String? = nil
+}
+
+// MARK: - Per-Tab Browser
+
+/// The Browser app's state lives on the tab, so switching tabs keeps each
+/// desktop's page. Agent navigations come only from real tool calls
+/// (`LiveActionPayload.openWeb`); the page is then loaded on this device, which
+/// is labelled as such and never replays non-GET requests.
+@MainActor
+@Observable
+final class DesktopBrowserState {
+    enum Source: Equatable { case none, user, agent(String) }
+
+    var address: String = ""
+    var url: URL? = nil
+    /// Bumped to make the web view load `url` (a user or agent navigation).
+    var loadToken: Int = 0
+    var source: Source = .none
+    /// An agent navigation that was not opened automatically (it looked like it
+    /// carried a one-time token), waiting for the user to choose to load it.
+    var heldAgentURL: String? = nil
+    var showingPreview = false
+
+    /// Gateway projects reach the machine's own dev servers through the
+    /// authenticated preview proxy; any other http(s) URL loads directly.
+    static func resolve(_ raw: String) -> URL? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if !text.contains("://") {
+            if text.hasPrefix("localhost") || text.hasPrefix("127.0.0.1") || text.hasPrefix("0.0.0.0") { text = "http://" + text }
+            else if text.contains(".") && !text.contains(" ") { text = "https://" + text }
+            else {
+                var c = URLComponents(string: "https://duckduckgo.com/")
+                c?.queryItems = [URLQueryItem(name: "q", value: text)]
+                return c?.url
+            }
+        }
+        guard let u = URL(string: text), let scheme = u.scheme?.lowercased() else { return nil }
+        if scheme == "mcpreview" { return u }
+        guard scheme == "http" || scheme == "https" else { return nil }
+        if let host = u.host?.lowercased(), ["localhost", "127.0.0.1", "0.0.0.0", "::1"].contains(host) {
+            let port = u.port ?? (scheme == "https" ? 443 : 80)
+            var c = URLComponents()
+            c.scheme = "mcpreview"
+            c.host = String(port)
+            c.path = u.path.isEmpty ? "/" : u.path
+            c.percentEncodedQuery = URLComponents(url: u, resolvingAgainstBaseURL: false)?.percentEncodedQuery
+            c.fragment = u.fragment
+            return c.url
+        }
+        return u
+    }
+
+    /// URLs that look like one-time links (sign-in codes, signatures, tokens)
+    /// are not reopened automatically: loading them again could use them up.
+    static func isSafeToReopen(_ raw: String) -> Bool {
+        guard let c = URLComponents(string: raw) else { return false }
+        let sensitive = ["token", "code", "key", "sig", "signature", "auth", "session", "otp", "password", "secret", "state", "nonce"]
+        for item in c.queryItems ?? [] {
+            let name = item.name.lowercased()
+            if sensitive.contains(where: { name == $0 || name.hasSuffix("_" + $0) || name.hasPrefix($0 + "_") }) { return false }
+        }
+        return true
+    }
+
+    func open(_ raw: String, by origin: Source) {
+        guard let u = Self.resolve(raw) else { return }
+        url = u
+        address = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        source = origin
+        heldAgentURL = nil
+        showingPreview = false
+        loadToken &+= 1
+    }
+
+    func showAgentVisit(id: String, url raw: String?) {
+        guard let raw else { return }
+        if case .agent(let current) = source, current == id { return }
+        if Self.isSafeToReopen(raw) {
+            open(raw, by: .agent(id))
+        } else {
+            heldAgentURL = raw
+            address = raw
+        }
+    }
 }
 
 // MARK: - Per-Tab Virtual Desktop
@@ -140,6 +225,11 @@ final class AgentDesktopTab: Identifiable {
     var model: String?
     var wallpaper: DesktopWallpaper
     let engine: LiveActivityEngine
+    let browser = DesktopBrowserState()
+
+    /// Only the visible tab animates its pointer; background tabs still move
+    /// their windows to follow their agent, instantly and without rendering.
+    var isVisible: Bool = true
 
     var windows: [DesktopAppKind: DesktopWindowState] = [:]
     var focusedApp: DesktopAppKind? = .code
@@ -189,6 +279,9 @@ final class AgentDesktopTab: Identifiable {
             zIndex: 1,
             isOpen: true
         )
+        self.engine.onPresent = { [weak self] action in
+            self?.choreographAgentAction(action)
+        }
     }
 
     var openWindowsSorted: [DesktopWindowState] {
@@ -208,7 +301,7 @@ final class AgentDesktopTab: Identifiable {
     // MARK: - Window Management
 
     func openApp(_ kind: DesktopAppKind, userInitiated: Bool) {
-        if userInitiated { takeManualControl() }
+        if userInitiated && kind != .chat { takeManualControl() }
         topZ += 1
         if var existing = windows[kind] {
             existing.isOpen = true
@@ -278,7 +371,7 @@ final class AgentDesktopTab: Identifiable {
     }
 
     func focusWindow(_ kind: DesktopAppKind, userInitiated: Bool) {
-        if userInitiated { takeManualControl() }
+        if userInitiated && kind != .chat { takeManualControl() }
         guard var win = windows[kind] else {
             openApp(kind, userInitiated: userInitiated)
             return
@@ -316,10 +409,8 @@ final class AgentDesktopTab: Identifiable {
 
     func returnToAgentControl() {
         controlMode = .agent
+        // Presents the latest action, which choreographs the desktop via onPresent.
         engine.catchUpInstantly()
-        if let latest = engine.currentAction {
-            choreographAgentAction(latest)
-        }
     }
 
     // MARK: - Event Ingestion & Virtual Mouse Choreography
@@ -330,14 +421,19 @@ final class AgentDesktopTab: Identifiable {
            let path = ev.detail?["path"]?.string ?? ev.follow?["path"]?.string {
             agentActiveFilePath = path
         }
-        let prevActionId = engine.currentAction?.id
         engine.ingest(ev, projects: projects, agentName: agentName)
-        guard controlMode == .agent, let next = engine.currentAction, next.id != prevActionId else { return }
-        choreographAgentAction(next)
     }
 
     func choreographAgentAction(_ action: LiveAction) {
         guard controlMode == .agent else { return }
+        switch action.payload {
+        case .openWeb(let url, _, _):
+            browser.showAgentVisit(id: action.id, url: url)
+        case .showBrowser(_, let url):
+            if let url { browser.showAgentVisit(id: action.id, url: url) } else { browser.showingPreview = true }
+        default:
+            break
+        }
         let targetApp: DesktopAppKind = {
             if case .runCommand(_, _, _, _, let isGit, _, _, _, _) = action.payload, isGit {
                 return .terminal
@@ -353,8 +449,8 @@ final class AgentDesktopTab: Identifiable {
         let mult = engine.effectiveSpeedMultiplier
         let alreadyOpenAndFocused = (windows[targetApp]?.isOpen == true && windows[targetApp]?.isMinimized == false && focusedApp == targetApp)
 
-        // Instant / high-backpressure mode: open immediately without extra mouse hops
-        if mult >= 50.0 {
+        // Background tab, instant or high-backpressure mode: open immediately without mouse hops
+        if mult >= 50.0 || !isVisible {
             openApp(targetApp, userInitiated: false)
             if let rect = windows[targetApp]?.normalizedRect {
                 mouse.position = CGPoint(x: rect.midX, y: rect.midY)
@@ -418,6 +514,32 @@ final class AgentDesktopTab: Identifiable {
         }
     }
 
+    /// Changes whenever something worth saving about this desktop changes.
+    var persistSignature: String {
+        let wins = windows.values.sorted { $0.id.rawValue < $1.id.rawValue }.map {
+            "\($0.id.rawValue):\($0.isOpen ? 1 : 0)\($0.isMinimized ? 1 : 0)\($0.isMaximized ? 1 : 0):\(Int($0.normalizedRect.minX * 1000)),\(Int($0.normalizedRect.minY * 1000)),\(Int($0.normalizedRect.width * 1000)),\(Int($0.normalizedRect.height * 1000))"
+        }
+        return ([wallpaper.rawValue, customTitle ?? "", focusedApp?.rawValue ?? ""] + wins).joined(separator: "|")
+    }
+
+    var snapshot: SavedDesktopTab {
+        SavedDesktopTab(
+            sessionId: sessionId, projectId: projectId, agentType: agentType, model: model,
+            customTitle: customTitle, wallpaper: wallpaper,
+            windows: Array(windows.values), focusedApp: focusedApp
+        )
+    }
+
+    func restore(from saved: SavedDesktopTab) {
+        customTitle = saved.customTitle ?? customTitle
+        wallpaper = saved.wallpaper
+        if !saved.windows.isEmpty {
+            windows = Dictionary(saved.windows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            topZ = max(topZ, (saved.windows.map(\.zIndex).max() ?? 10) + 1)
+        }
+        focusedApp = saved.focusedApp ?? focusedApp
+    }
+
     private func defaultDockPoint(for app: DesktopAppKind) -> CGPoint {
         let all = DesktopAppKind.allCases
         let idx = all.firstIndex(of: app) ?? 0
@@ -443,13 +565,48 @@ final class AgentDesktopTab: Identifiable {
     }
 }
 
+struct SavedDesktopTab: Codable, Equatable {
+    let sessionId: String
+    let projectId: String?
+    let agentType: String
+    let model: String?
+    let customTitle: String?
+    let wallpaper: DesktopWallpaper
+    let windows: [DesktopWindowState]
+    let focusedApp: DesktopAppKind?
+}
+
 // MARK: - Multi-Agent Chrome Tab Store
 
 @MainActor
 @Observable
 final class DesktopTabStore {
     var tabs: [AgentDesktopTab] = []
-    var activeTabId: String? = nil
+    var activeTabId: String? = nil {
+        didSet { syncVisibility() }
+    }
+    /// UserDefaults key for this machine's saved tabs (set by AppModel); nil = not saved.
+    @ObservationIgnored var persistKey: String? = nil
+    @ObservationIgnored private var restored = false
+
+    private func syncVisibility() {
+        let visible = activeTab?.id
+        for t in tabs { t.isVisible = t.id == visible }
+    }
+
+    /// Saves open tabs, their order, titles, wallpapers and window layouts.
+    func persist() {
+        guard let key = persistKey else { return }
+        let saved = SavedTabs(tabs: tabs.map(\.snapshot), active: activeTabId)
+        if let data = try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data, forKey: key) }
+    }
+
+    private struct SavedTabs: Codable { let tabs: [SavedDesktopTab]; let active: String? }
+
+    private func loadSaved() -> SavedTabs? {
+        guard let key = persistKey, let data = UserDefaults.standard.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(SavedTabs.self, from: data)
+    }
 
     var activeTab: AgentDesktopTab? {
         if let id = activeTabId, let found = tabs.first(where: { $0.id == id }) { return found }
@@ -480,12 +637,27 @@ final class DesktopTabStore {
         )
         tabs.append(tab)
         activeTabId = tab.id
+        persist()
         return tab
     }
 
     /// Ensures the tab bar has tabs for live sessions on initial connect without
     /// resurrecting tabs the user explicitly closed.
     func bootstrapIfNeeded(from agents: [Agent]) {
+        if tabs.isEmpty && !restored, let saved = loadSaved() {
+            restored = true
+            for s in saved.tabs {
+                guard let a = agents.first(where: { $0.id == s.sessionId }), !a.isArchived else { continue }
+                let tab = openOrSelectTab(for: a, wallpaper: s.wallpaper)
+                tab.restore(from: s)
+            }
+            if !tabs.isEmpty {
+                activeTabId = tabs.contains(where: { $0.id == saved.active }) ? saved.active : tabs.first?.id
+                persist()
+                return
+            }
+        }
+        restored = true
         guard tabs.isEmpty else {
             // Update metadata on existing tabs
             for tab in tabs {
@@ -510,6 +682,7 @@ final class DesktopTabStore {
     func selectTab(_ id: String) {
         if tabs.contains(where: { $0.id == id }) {
             activeTabId = id
+            persist()
         }
     }
 
@@ -518,6 +691,7 @@ final class DesktopTabStore {
         if let tab = tabs.first(where: { $0.id == id }) {
             tab.customTitle = trimmed.isEmpty ? nil : trimmed
         }
+        persist()
     }
 
     func moveTab(from sourceIndex: Int, to destinationIndex: Int) {
@@ -527,6 +701,7 @@ final class DesktopTabStore {
         let item = tabs.remove(at: sourceIndex)
         let target = destinationIndex > sourceIndex ? destinationIndex - 1 : destinationIndex
         tabs.insert(item, at: min(max(0, target), tabs.count))
+        persist()
     }
 
     func removeTab(_ id: String) {
@@ -539,11 +714,14 @@ final class DesktopTabStore {
                 activeTabId = tabs.last?.id
             }
         }
+        persist()
     }
 
+    /// Clears the in-memory tabs (machine switch / sign-out); saved layouts stay.
     func reset() {
         tabs = []
         activeTabId = nil
+        restored = false
     }
 
     func ingestEvent(_ ev: TimelineEvent, projects: [Project], agents: [Agent]) {
