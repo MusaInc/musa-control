@@ -422,7 +422,7 @@ private struct DesktopBrowserApp: View {
         if browser.showingPreview && !projectId.isEmpty {
             PreviewPanel(projectId: projectId)
         } else if let url = browser.url {
-            DesktopWebView(url: url, token: browser.loadToken, controller: controller)
+            BrowserPageView(url: url, token: browser.loadToken, controller: controller)
         } else {
             startPage
         }
@@ -529,7 +529,7 @@ private struct DesktopBrowserApp: View {
 /// A WKWebView that loads only on explicit navigations (`token` changes), so
 /// in-page navigation, back/forward and SwiftUI re-renders never reset the page.
 /// Local dev servers load through the gateway's authenticated mcpreview proxy.
-private struct DesktopWebView: UIViewRepresentable {
+private struct BrowserPageView: UIViewRepresentable {
     @Environment(AppModel.self) private var app
     let url: URL
     let token: Int
