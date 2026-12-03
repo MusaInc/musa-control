@@ -514,3 +514,10 @@ final class DesktopPlaybackTests: XCTestCase {
     }
 }
 
+/// Lets tests write event details as plain literals (`["path": .string("/a")]`).
+extension JSONValue: ExpressibleByDictionaryLiteral {
+    public init(dictionaryLiteral elements: (String, JSONValue)...) {
+        self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
+    }
+}
+
