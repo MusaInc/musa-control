@@ -27,7 +27,16 @@ struct MultiAgentDesktopShell: View {
         .sheet(isPresented: $app.showNewDesktopTab) {
             NewDesktopTabSheet()
         }
-        .accessibilityIdentifier("desktop.shell")
+        // A leaf marker, not the container: an identifier on the container would
+        // replace every child's identifier (dock, tabs, machine switcher) for UI tests.
+        .overlay(alignment: .topLeading) {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .accessibilityElement()
+                .accessibilityLabel("Musa Control desktop")
+                .accessibilityIdentifier("desktop.shell")
+                .allowsHitTesting(false)
+        }
     }
 
     private var emptyDesktopLaunchpad: some View {

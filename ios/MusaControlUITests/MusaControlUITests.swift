@@ -77,12 +77,12 @@ final class MusaControlUITests: XCTestCase {
         snap(app, "workflow-1-agent-control")
 
         // Switch between agent tabs (each keeps its own desktop).
-        let tabs = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'tab.' AND NOT identifier IN {'tab.new', 'tab.more'}"))
-        if tabs.count > 1 {
-            tabs.element(boundBy: 1).tap(); sleep(2)
-            snap(app, "workflow-2-second-tab")
-            tabs.element(boundBy: 0).tap(); sleep(1)
-        }
+        let second = app.staticTexts.matching(identifier: "tab.claude:sample-6").firstMatch
+        let first = app.staticTexts.matching(identifier: "tab.claude:sample-1").firstMatch
+        XCTAssertTrue(second.waitForExistence(timeout: 5), "fixture agents open as tabs")
+        second.tap(); sleep(5) // this agent fetches a docs page in the fixture replay
+        snap(app, "workflow-2-second-tab")
+        first.tap(); sleep(1)
 
         // A dock click is a manual takeover; Follow Agent returns control.
         el(app, "dock.terminal").tap(); sleep(1)
