@@ -419,12 +419,14 @@ final class DesktopPlaybackTests: XCTestCase {
         e.ingest(ev(1, "agent.command", ["command": .string("npm test")]))
         e.ingest(ev(2, "agent.image", ["path": .string("/tmp/a.png")]))
         e.ingest(ev(3, "agent.read", ["path": .string("/repo/a.swift")]))
+        e.ingest(ev(4, "agent.read", ["path": .string("/repo/b.swift")]))
         XCTAssertEqual(e.currentAction?.id, "1")
-        XCTAssertEqual(e.queuedCount, 2)
+        XCTAssertEqual(e.queuedCount, 3)
+        // Three or more waiting: playback speeds up to catch up.
         XCTAssertGreaterThan(e.effectiveSpeedMultiplier, e.speed.multiplier)
-        try await Task.sleep(nanoseconds: 4_000_000_000)
+        try await Task.sleep(nanoseconds: 4_500_000_000)
         XCTAssertEqual(e.queuedCount, 0)
-        XCTAssertEqual(e.currentAction?.id, "3")
+        XCTAssertEqual(e.currentAction?.id, "4")
     }
 
     @MainActor
