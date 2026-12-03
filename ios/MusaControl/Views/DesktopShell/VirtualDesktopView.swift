@@ -322,7 +322,7 @@ struct VirtualDesktopView: View {
 
     private func seedTabHistoryIfNeeded() async {
         guard tab.engine.history.isEmpty else { return }
-        if let timeline = try? await app.client.get("/api/agents/\(tab.sessionId.pathSegment)/timeline", query: ["limit": "120"], as: [TimelineEvent].self) {
+        if let timeline = try? await app.client.get("/api/agents/\(tab.sessionId.pathSegment)/timeline", ["limit": "120"], as: [TimelineEvent].self) {
             tab.engine.seedSession(tab.sessionId, events: timeline, projects: app.projects, agentName: agent?.agentName)
             if let last = tab.engine.currentAction, tab.controlMode == .agent {
                 tab.openApp(DesktopAppKind.forSurface(last.surface), userInitiated: false)

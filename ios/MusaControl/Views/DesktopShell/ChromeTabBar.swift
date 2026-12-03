@@ -451,7 +451,7 @@ struct NewDesktopTabSheet: View {
 
     private func syncModelDefaults() {
         selectedModel = catalog?.defaultModel ?? catalog?.models.first?.id ?? ""
-        selectedEffort = catalog?.defaultEffort ?? catalog?.efforts?.first ?? ""
+        selectedEffort = catalog?.defaultEffort ?? catalog?.efforts.first ?? ""
     }
 
     private func launchNewDesktop() async {
