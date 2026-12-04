@@ -465,6 +465,7 @@ private struct DesktopWindowChrome<Content: View>: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(isFocused ? Theme.text : Theme.textDim)
                     .lineLimit(1)
+                    .accessibilityIdentifier("window.\(window.id.rawValue).title")
             }
             .layoutPriority(-1)
 

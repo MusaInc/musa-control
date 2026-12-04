@@ -147,36 +147,46 @@ final class MusaControlUITests: XCTestCase {
         for (orientation, tag) in [(UIDeviceOrientation.landscapeLeft, "landscape"), (.portrait, "portrait")] {
             let app = launch(orientation: orientation, appearance: "light", extra: ["-noLive"])
             XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 10))
-            for d in ["dock.files", "dock.terminal", "dock.photos", "dock.github", "dock.browser"] {
-                if el(app, d).waitForExistence(timeout: 3) { el(app, d).tap(); usleep(700_000) }
-            }
-            sleep(1)
+            // The chat, code and Files fit in both orientations. At higher counts
+            // Arrange intentionally cascades overflow to keep windows usable.
+            let dockFiles = el(app, "dock.files")
+            XCTAssertTrue(dockFiles.waitForExistence(timeout: 5))
+            dockFiles.tap()
+            let close = el(app, "window.files.close")
+            XCTAssertTrue(close.waitForExistence(timeout: 5))
             snap(app, "windows-\(tag)-1-opened")
-            let screen = app.windows.firstMatch.frame.insetBy(dx: -1, dy: -1)
-            for k in ["chat", "code", "files", "terminal", "photos", "github", "browser"] {
-                let close = el(app, "window.\(k).close")
-                if close.exists { XCTAssertTrue(screen.contains(close.frame), "\(k) title bar is on screen") }
-                let grip = el(app, "window.\(k).resize")
-                if grip.exists { XCTAssertTrue(screen.contains(grip.frame), "\(k) bottom corner is on screen") }
+            let window = app.windows.firstMatch
+            let screen = window.frame.insetBy(dx: -1, dy: -1)
+            let kinds = ["chat", "code", "files"]
+            for kind in kinds {
+                let button = el(app, "window.\(kind).close")
+                let grip = el(app, "window.\(kind).resize")
+                XCTAssertTrue(button.exists && screen.contains(button.frame), "\(kind) title bar is on screen")
+                XCTAssertTrue(grip.exists && screen.contains(grip.frame), "\(kind) bottom corner is on screen")
             }
 
             el(app, "desktop.appmenu").tap()
             let arrange = app.buttons["Arrange Windows"].firstMatch
-            if arrange.waitForExistence(timeout: 3) { arrange.tap() }
+            XCTAssertTrue(arrange.waitForExistence(timeout: 5))
+            arrange.tap()
             sleep(1)
             snap(app, "windows-\(tag)-2-arranged")
-            // Tiled: no two title bars share a spot.
-            let closes = ["chat", "code", "files", "terminal", "photos", "github", "browser"].map { el(app, "window.\($0).close") }.filter(\.exists).map(\.frame)
-            for (i, a) in closes.enumerated() { for b in closes[(i + 1)...] { XCTAssertFalse(a.intersects(b), "arranged windows don't stack") } }
-
-            let files = el(app, "window.files.close")
-            if files.exists {
-                let grab = files.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).withOffset(CGVector(dx: 120, dy: 0))
-                grab.press(forDuration: 0.25, thenDragTo: app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.003, dy: 0.5)))
-                sleep(1)
-                snap(app, "windows-\(tag)-3-snapped-left")
-                XCTAssertLessThan(el(app, "window.files.close").frame.minX, screen.width * 0.12, "snapped to the left edge")
+            let closes = kinds.map { el(app, "window.\($0).close").frame }
+            for (i, a) in closes.enumerated() {
+                for b in closes.dropFirst(i + 1) {
+                    XCTAssertFalse(a.intersects(b), "windows that fit tile without overlapping")
+                }
             }
+
+            let title = el(app, "window.files.title")
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            XCTAssertTrue(title.isHittable, "Files title bar is exposed")
+            XCTAssertGreaterThan(close.frame.minX, screen.width * 0.25, "Files starts in the right column")
+            title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                .press(forDuration: 0.25, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5)))
+            sleep(1)
+            snap(app, "windows-\(tag)-3-snapped-left")
+            XCTAssertLessThan(close.frame.minX, screen.width * 0.12, "snapped to the left edge")
             app.terminate()
         }
     }
