@@ -5,6 +5,8 @@ import Foundation
 /// CI simulator with no route to the VPS. Only used when the app is launched
 /// with -UITestFixtures; a normal launch never touches it.
 struct FixtureTransport: GatewayTransport {
+    /// Set once a UI test opens a new agent tab.
+    static let launched = LockedFlag()
     /// Fixture timestamps are relative to this instant; every response is
     /// shifted so it lands at "now", so ages, auras and heartbeats look the
     /// same whenever the tests run.
@@ -37,6 +39,7 @@ struct FixtureTransport: GatewayTransport {
         ("GET", "^/api/overview$", "overview.json"),
         ("GET", "^/api/projects$", "projects.json"),
         ("GET", "^/api/agents$", "agents.json"),
+        ("GET", "^/api/fs/locate$", "fs-locate.json"),
         ("GET", "^/api/agents/[^/]+/timeline$", "agent-timeline.json"),
         ("GET", "^/api/agents/[^/]+/screen$", "agent-screen.json"),
         ("GET", "^/api/projects/[^/]+$", "project-detail.json"),
@@ -85,6 +88,24 @@ struct FixtureTransport: GatewayTransport {
             if rel.hasSuffix(".txt") { return reply(Data("Swing tuning (sample)\n- rope length 14 m\n- release boost 1.2x\n".utf8), type: "text/plain") }
             if let u = Bundle.main.url(forResource: rel.contains("figure") ? "shot-2" : "shot-3", withExtension: "jpg", subdirectory: "Fixtures"), let d = try? Data(contentsOf: u) { return reply(d, type: "image/jpeg") }
         }
+        // New tab: a session with no project, started in the sample home folder.
+        // Later agent lists include it, as the real gateway's would.
+        if method == "POST", path == "/api/agents" {
+            Self.launched.withLock { $0 = true }
+            return reply(Data(#"{"id":"new-1","tmux":null,"sessionKey":"claude:new-1","runtime":"structured"}"#.utf8))
+        }
+        if method == "GET", path == "/api/agents", Self.launched.withLock({ $0 }), let d = Self.fixture("agents"),
+           var list = try? JSONSerialization.jsonObject(with: Self.rebased(d)) as? [[String: Any]] {
+            let now = Date().timeIntervalSince1970 * 1000
+            list.insert([
+                "id": "claude:new-1", "agent": "claude", "agentName": "Claude Code", "sessionId": "new-1", "project": NSNull(),
+                "projectInferred": false, "cwd": "/home/dev", "workdir": "/home/dev", "repo": NSNull(), "title": "New session",
+                "customTitle": NSNull(), "archived": false, "status": "idle", "statusText": "Waiting for instructions",
+                "lastActivity": now, "startedAt": now, "model": "sample-model", "pid": 4321, "mode": "structured", "runtime": "structured",
+                "controllable": true, "queued": [] as [Any],
+            ], at: 0)
+            if let out = try? JSONSerialization.data(withJSONObject: list) { return reply(out) }
+        }
         // Per-agent sessions and per-file contents when there's a fixture for
         // them; otherwise the shared sample below.
         if method == "GET", path.range(of: "^/api/agents/[^/]+/timeline$", options: .regularExpression) != nil {
@@ -100,4 +121,11 @@ struct FixtureTransport: GatewayTransport {
         if method != "GET" { return reply(Data("{\"ok\":true}".utf8)) }
         return reply(Data("{\"error\":\"No fixture for \(path)\"}".utf8), 404)
     }
+}
+
+/// A tiny thread-safe Bool for the fixture transport's one piece of state.
+final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func withLock<T>(_ body: (inout Bool) -> T) -> T { lock.lock(); defer { lock.unlock() }; return body(&value) }
 }

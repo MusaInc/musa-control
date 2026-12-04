@@ -179,7 +179,7 @@ struct DesktopPane: View {
             }
             let name = "desktop-\(desk.display)-\(Int(Date().timeIntervalSince1970)).png"
             do {
-                let up = try await app.client.upload("/api/attachments", query: ["project": agent.project ?? "musa-control", "name": name], data: png, as: [String: String].self)
+                let up = try await app.client.upload("/api/attachments", query: ["project": agent.project ?? Project.homeId, "name": name], data: png, as: [String: String].self)
                 if let p = up["path"] {
                     _ = try await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/send", ["text": "Remote Desktop screenshot (display :\(desk.display)):", "attachments": [["name": name, "path": p]]], as: OK.self)
                 }

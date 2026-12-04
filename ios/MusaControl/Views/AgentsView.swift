@@ -48,7 +48,7 @@ struct AgentsView: View {
                                     text: "Select a conversation",
                                     detail: "Start or resume Claude Code, Codex or Gemini sessions. Live messages, diffs, images, commands and approvals stream in real time."
                                 )
-                                Button { app.launcherProject = projectFilter ?? app.activeProjectId; app.showLauncher = true } label: {
+                                Button { app.launcherProject = projectFilter; app.showLauncher = true } label: {
                                     Label("New conversation", systemImage: "plus")
                                 }
                                 .buttonStyle(.borderedProminent).tint(Theme.accent)
@@ -108,7 +108,7 @@ struct AgentsView: View {
                         }
                     }
                     IconButton(systemName: "plus", help: "New conversation (⇧⌘N)", tint: Theme.accent) {
-                        app.launcherProject = projectFilter ?? app.agent(app.focusedAgent)?.project ?? app.activeProjectId
+                        app.launcherProject = projectFilter
                         app.showLauncher = true
                     }
                     .accessibilityIdentifier("agents.new")
@@ -232,6 +232,9 @@ struct BackBar: View {
 struct AgentDetail: View {
     let agent: Agent
     var onBack: (() -> Void)? = nil
+    /// Inside a desktop window: one compact header line, the approval card next
+    /// to the composer, and every pixel left for the conversation.
+    var embedded: Bool = false
     @Environment(AppModel.self) private var app
     @State private var confirmEnd = false
     @State private var showScreenSheet = false
@@ -243,8 +246,8 @@ struct AgentDetail: View {
     var body: some View {
         VStack(spacing: 0) {
             if let onBack { BackBar(title: "Agents", action: onBack) }
-            header
-            if let p = agent.approval {
+            if embedded { compactHeader } else { header }
+            if let p = agent.approval, !embedded {
                 ApprovalCard(agent: agent, prompt: p)
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .frame(maxWidth: 880).frame(maxWidth: .infinity)
@@ -253,6 +256,20 @@ struct AgentDetail: View {
             }
             AgentTimeline(agent: agent)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let p = agent.approval, embedded {
+                // Approvals sit right above the composer, in the conversation's
+                // flow, and scroll on their own when the request is long.
+                ScrollView {
+                    ApprovalCard(agent: agent, prompt: p)
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                }
+                .frame(maxHeight: 340)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Theme.yellow.opacity(0.06))
+                .overlay(alignment: .top) { Rectangle().fill(Theme.yellow.opacity(0.35)).frame(height: 1) }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .accessibilityIdentifier("chat.approval")
+            }
             if let error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(Theme.caption).foregroundStyle(Theme.red)
@@ -342,10 +359,12 @@ struct AgentDetail: View {
                         IconButton(systemName: "stop.circle", help: "Interrupt (⌘.)", tint: Theme.yellow) {
                             act { _ = try await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/interrupt", [:], as: OK.self) }
                         }
-                    } else if !agent.isLive, let sid = agent.sessionId, let p = agent.project {
+                    } else if !agent.isLive, let sid = agent.sessionId {
                         Button {
                             act {
-                                let r = try await app.client.send("POST", "/api/agents", ["agent": agent.agent, "project": p, "resume": sid, "runtime": "structured"], as: LaunchResult.self)
+                                var body: [String: Any] = ["agent": agent.agent, "resume": sid, "runtime": "structured", "allowDuplicate": true]
+                                if let cwd = agent.cwd { body["cwd"] = cwd } else if let p = agent.project { body["project"] = p }
+                                let r = try await app.client.send("POST", "/api/agents", body, as: LaunchResult.self)
                                 if let k = r.sessionKey { app.focusedAgent = k }
                             }
                         } label: {
@@ -396,6 +415,63 @@ struct AgentDetail: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
     }
 
+    /// One line: status dot, conversation title over "agent · model · place",
+    /// then the few controls that matter. Text truncates; it never wraps.
+    var compactHeader: some View {
+        HStack(spacing: 8) {
+            StatusDot(status: agent.status, size: 7)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(agent.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1).truncationMode(.tail)
+                Text(compactSubtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(agent.status == "approval" ? Theme.yellow : Theme.textFaint)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { renameText = agent.title; showRename = true }
+            .accessibilityIdentifier("chat.header.title")
+
+            HStack(spacing: 0) {
+                if agent.controllable && agent.isLive {
+                    if agent.status == "paused" {
+                        IconButton(systemName: "play.fill", help: "Resume agent", tint: Theme.green) {
+                            act { _ = try await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/resume", [:], as: OK.self) }
+                        }
+                    } else if agent.status == "working" {
+                        IconButton(systemName: "stop.circle", help: "Interrupt (⌘.)", tint: Theme.yellow) {
+                            act { _ = try await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/interrupt", [:], as: OK.self) }
+                        }
+                    }
+                }
+                moreMenu
+            }
+            .fixedSize()
+        }
+        .padding(.leading, 12).padding(.trailing, 4)
+        .frame(height: 42)
+        .background(Theme.surface)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+    }
+
+    var compactSubtitle: String {
+        if agent.status == "approval" || agent.status == "working" || agent.status == "paused" { return nowText }
+        var parts = [agent.agentName]
+        if let m = agent.model, !m.isEmpty { parts.append(m) }
+        if let place = placeLabel { parts.append(place) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The repository (or folder) the agent is in now, home shown as ~.
+    var placeLabel: String? {
+        if let r = agent.repo { return r.name }
+        guard let dir = agent.workdir ?? agent.cwd else { return nil }
+        return PathText.tilde(dir, home: app.homePath)
+    }
+
     var nowText: String {
         switch agent.status {
         case "approval": return "Waiting for your approval"
@@ -415,6 +491,11 @@ struct AgentDetail: View {
                 renameText = agent.title
                 showRename = true
             } label: { Label("Rename conversation…", systemImage: "pencil") }
+            if embedded && agent.controllable && agent.isLive && agent.status != "paused" {
+                Button {
+                    act { _ = try await app.client.send("POST", "/api/agents/\(agent.id.pathSegment)/pause", [:], as: OK.self) }
+                } label: { Label("Pause agent", systemImage: "pause") }
+            }
             Button {
                 Task { await app.archiveAgent(agent.id, archived: !agent.isArchived) }
             } label: { Label(agent.isArchived ? "Unarchive conversation" : "Archive conversation", systemImage: agent.isArchived ? "tray.and.arrow.up" : "archivebox") }
@@ -459,6 +540,10 @@ struct AgentTimeline: View {
     @State private var events: [TimelineEvent] = []
     @State private var inspection: InspectionItem?
     @State private var following = true
+    /// When the feed last grew: the bottom marker leaving the screen right
+    /// after new content is the content pushing it, not the user scrolling up.
+    @State private var lastGrowth = Date.distantPast
+    @Environment(\.compactLayout) private var compact
     @State private var loaded = false
 
     var merged: [TimelineEvent] {
@@ -556,8 +641,12 @@ struct AgentTimeline: View {
                     }
                     streamingTail(liveStream: liveStream, liveThinking: liveThinking, liveCmdOut: liveCmdOut)
                     Color.clear.frame(height: 12).id("bottom")
+                        // Any scrolling (touch, trackpad, mouse wheel) that reveals
+                        // or hides the end of the conversation starts/stops following.
+                        .onAppear { following = true }
+                        .onDisappear { if Date().timeIntervalSince(lastGrowth) > 0.8 { following = false } }
                 }
-                .padding(.horizontal, 20).padding(.vertical, 14)
+                .padding(.horizontal, compact ? 12 : 20).padding(.vertical, compact ? 10 : 14)
                 .frame(maxWidth: 880, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
@@ -565,9 +654,11 @@ struct AgentTimeline: View {
                 if v.translation.height > 12 { following = false }
             })
             .onChange(of: items.count) { _, _ in
+                lastGrowth = Date()
                 if following { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) } }
             }
             .onChange(of: liveStream.count) { _, _ in
+                lastGrowth = Date()
                 if following { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: loaded) { _, l in
@@ -953,7 +1044,7 @@ struct AgentComposer: View {
 
     func upload(data: Data, name: String) async {
         do {
-            let r = try await app.client.upload("/api/attachments", query: ["project": agent.project ?? "musa-control", "name": name], data: data, as: [String: String].self)
+            let r = try await app.client.upload("/api/attachments", query: ["project": agent.project ?? Project.homeId, "name": name], data: data, as: [String: String].self)
             if let p = r["path"] { attachments.append((name, p)) }
         } catch { self.error = "Attachment failed: \(error.localizedDescription)" }
     }

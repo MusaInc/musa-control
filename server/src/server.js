@@ -239,6 +239,18 @@ export function createServer(overrides = {}) {
     return { ...d, localServers: ports, git: await git.status(params.id).catch((e) => ({ error: e.message })), builds: builds.list(params.id, 10) };
   });
   route("POST", "/api/projects/:id/watch", async ({ params, body }) => watcher.activate(params.id, Math.min(+body.minutes || 30, 240)));
+  // Where an absolute path lives: its directory, the configured project (if
+  // any) and the git repository around it (any repo on the machine, not only
+  // configured ones). The desktop uses it to follow an agent anywhere.
+  route("GET", "/api/fs/locate", ({ q }) => {
+    const raw = q.get("path") || projects.home.path;
+    const r = projects.resolveInside("root", raw, { mustExist: true });
+    const isDir = fs.statSync(r.full).isDirectory();
+    const repo = projects.repoFor(r.full);
+    const proj = projects.forPath(r.full);
+    return { path: r.full, dir: isDir ? r.full : path.dirname(r.full), isDir, home: projects.home.path,
+      project: proj ? proj.id : null, repo: repo ? { id: repo.id, name: repo.name, path: repo.path, github: repo.github || null } : null };
+  });
   route("GET", "/api/projects/:id/files", ({ params, q }) => files.list(params.id, q.get("path") || ""));
   route("GET", "/api/projects/:id/file", ({ params, q }) => files.read(params.id, q.get("path")));
   route("PUT", "/api/projects/:id/file", async ({ params, body, res }) => { const r = await files.write(params.id, body.path, String(body.text ?? ""), body.baseSha || null, { force: Boolean(body.force) }); json(res, r.status, r.body); }, { bodyLimit: 8 * 1024 * 1024 });
@@ -381,7 +393,7 @@ export function createServer(overrides = {}) {
   route("POST", "/api/agents/:id/pause", ({ params }) => agents.pause(decodeURIComponent(params.id)));
   route("POST", "/api/agents/:id/resume", ({ params }) => agents.resume(decodeURIComponent(params.id)));
   route("POST", "/api/agents/:id/end", ({ params, body }) => { confirm(body, "end"); return agents.end(decodeURIComponent(params.id)); });
-  route("POST", "/api/attachments", async ({ q, req }) => agents.attachFile(q.get("project"), q.get("name"), await readBody(req, 60 * 1024 * 1024)), { raw: true });
+  route("POST", "/api/attachments", async ({ q, req }) => agents.attachFile(q.get("project") || "home", q.get("name"), await readBody(req, 60 * 1024 * 1024)), { raw: true });
 
   // ---------- push notifications ----------
   route("GET", "/api/push", ({ device }) => push.status(device));
@@ -513,6 +525,7 @@ export function createServer(overrides = {}) {
   // Static project builds (Godot web exports, built sites) with the headers
   // Godot's threaded builds need.
   route("GET", "/static/:project/*", async ({ params, req, res }) => {
+    if (projects.isBuiltin(params.project)) throw Object.assign(new Error("Static hosting is only for projects"), { status: 403 });
     const r = projects.resolveInside(params.project, decodeURIComponent(params.rest || "index.html"));
     let full = r.full;
     if (fs.statSync(full).isDirectory()) full = path.join(full, "index.html");

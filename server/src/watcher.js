@@ -94,6 +94,8 @@ export function createWatcher(cfg, db, projects, events, screenshots) {
 
   async function activate(id, minutes = cfg.watch.idleMinutes) {
     const project = projects.get(id);
+    // Home and the whole computer are never watched (far too many folders).
+    if (project.virtual) return { project: id, dirs: 0, until: 0 };
     let state = active.get(id);
     const until = Date.now() + minutes * 60_000;
     if (state) { state.until = Math.max(state.until, until); return { project: id, dirs: state.watchers.size, until: state.until }; }

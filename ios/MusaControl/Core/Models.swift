@@ -62,6 +62,61 @@ struct Project: Codable, Identifiable, Hashable {
 
 struct PublicPreview: Codable, Hashable { let label: String; let url: String }
 
+/// Built-in locations that are not projects. "root" addresses any path on the
+/// machine (the gateway still applies the account's permissions and refuses
+/// secret files); "home" is where new agent sessions start.
+extension Project {
+    static let computerId = "root"
+    static let homeId = "home"
+    static let computer = Project(id: computerId, name: "Computer", path: "/", kind: "folder", git: false, github: nil)
+    static func home(at path: String) -> Project {
+        Project(id: homeId, name: "Home", path: path, kind: "folder", git: false, github: nil)
+    }
+    var isBuiltin: Bool { id == Project.computerId || id == Project.homeId }
+
+    /// The path of `absolute` relative to this project, if it is inside it.
+    func relative(_ absolute: String) -> String? {
+        if path == "/" { return absolute.hasPrefix("/") ? String(absolute.dropFirst()) : nil }
+        if absolute == path { return "" }
+        return absolute.hasPrefix(path + "/") ? String(absolute.dropFirst(path.count + 1)) : nil
+    }
+
+    /// The absolute path of a path relative to this project.
+    func absolute(_ rel: String) -> String {
+        let r = rel.hasPrefix("/") ? String(rel.dropFirst()) : rel
+        if r.isEmpty { return path }
+        return path == "/" ? "/" + r : path + "/" + r
+    }
+
+    /// Where an absolute path lives: the deepest configured project that holds
+    /// it, else the whole computer. Relative paths have no location.
+    static func locate(_ absolute: String?, in projects: [Project]) -> (project: Project, rel: String)? {
+        guard let absolute, absolute.hasPrefix("/") else { return nil }
+        let match = projects.filter { !$0.isBuiltin && $0.relative(absolute) != nil }.max { $0.path.count < $1.path.count }
+        let p = match ?? computer
+        return (p, p.relative(absolute) ?? "")
+    }
+}
+
+/// `/api/fs/locate`: where an absolute path lives on the machine.
+struct FsLocation: Codable, Hashable {
+    let path: String
+    let dir: String
+    let isDir: Bool
+    let home: String
+    let project: String?
+    let repo: AgentRepo?
+}
+
+/// The repository an agent is working in right now (any git repository on
+/// the machine; ad-hoc ones get a "repo-…" id the Git API accepts).
+struct AgentRepo: Codable, Hashable {
+    let id: String
+    let name: String
+    let path: String
+    let github: String?
+}
+
 struct ProjectCommand: Codable, Hashable, Identifiable { let id: String; let label: String; let command: String }
 
 struct LocalServer: Codable, Hashable { let port: Int; let process: String?; let pid: Int?; let cwd: String?; var label: String? }
@@ -195,6 +250,10 @@ struct Agent: Codable, Identifiable, Hashable {
     let counts: AgentCounts?
     let lastEvent: LastEvent?
     let queued: [QueuedMessage]?
+    /// The directory the agent last worked in (follows `cd` and file paths).
+    let workdir: String?
+    /// The git repository around `workdir`, if any.
+    let repo: AgentRepo?
 
     var isLive: Bool { ["working", "approval", "idle", "paused"].contains(status) && pid != nil }
     var isArchived: Bool { archived == true }
@@ -416,3 +475,19 @@ struct TmuxList: Codable { let sessions: [TmuxSession] }
 struct OK: Codable { let ok: Bool? }
 struct ScreenCapture: Codable { let text: String?; let controllable: Bool; let tmux: String? }
 struct TrashItem: Codable, Identifiable, Hashable { let id: String; let project: String; let path: String; let at: Double }
+
+/// Short path text for headers and tabs: home shown as ~.
+enum PathText {
+    static func tilde(_ path: String, home: String) -> String {
+        guard !home.isEmpty, home != "/" else { return path }
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
+        return path
+    }
+    /// The last component, or ~ for home and / for the root.
+    static func place(_ path: String, home: String) -> String {
+        if path == home { return "~" }
+        if path == "/" { return "/" }
+        return (path as NSString).lastPathComponent
+    }
+}

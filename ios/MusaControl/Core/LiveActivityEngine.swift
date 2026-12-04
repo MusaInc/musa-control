@@ -168,6 +168,23 @@ struct LiveImageItem: Identifiable, Equatable {
 // MARK: - Activity Interpreter (Pure, Deterministic)
 
 enum LiveActivityInterpreter {
+    /// The folder a filesystem-browsing command looks at ("." for the current
+    /// one), or nil when the command does something else. Only the first
+    /// command of a chain counts: `cd src && ls` → "src", `ls -la docs | head` → "docs".
+    static func navigationTarget(_ command: String) -> String? {
+        let first = command.components(separatedBy: CharacterSet(charactersIn: "|;&\n")).first ?? command
+        var words = first.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard let verb = words.first else { return nil }
+        words.removeFirst()
+        let args = words.filter { !$0.hasPrefix("-") }.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
+        switch verb {
+        case "cd": return args.first ?? "~"
+        case "ls", "tree", "exa", "eza": return args.last ?? "."
+        case "find", "fd": return args.first.flatMap { $0.hasPrefix("/") || $0.hasPrefix(".") || $0.hasPrefix("~") ? $0 : nil } ?? "."
+        default: return nil
+        }
+    }
+
     /// Translates any raw Musa Control `TimelineEvent` (from Claude, Codex, Gemini,
     /// file watcher, screenshot detector, or Visualiser) into a visual `LiveAction`.
     /// Never invents code, commands, output, or visuals.
@@ -273,16 +290,18 @@ enum LiveActivityInterpreter {
             let ok = detail?["ok"]?.bool
             let exitCode = detail?["exitCode"]?.int
             let hasResult = output != nil || ok != nil || exitCode != nil
+            // Looking around the filesystem (cd, ls, find, tree) shows in Files.
+            let browsing = !isGit && !isTest && navigationTarget(cmd) != nil
             return LiveAction(
                 id: ev.stableId,
                 ts: ev.ts,
                 sessionId: ev.session,
                 agentLabel: label,
                 projectId: ev.project,
-                surface: .terminal,
+                surface: browsing ? .fileBrowser : .terminal,
                 origin: hasResult ? .reconstructed : .liveStream,
                 title: desc?.isEmpty == false ? desc! : "$ \(cmd.prefix(80))",
-                subtitle: isTest ? "Tests" : (isGit ? "Git" : "Shell"),
+                subtitle: isTest ? "Tests" : (isGit ? "Git" : (browsing ? "Files" : "Shell")),
                 payload: .runCommand(
                     sessionId: ev.session,
                     command: cmd,

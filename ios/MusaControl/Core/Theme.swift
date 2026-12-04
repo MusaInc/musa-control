@@ -86,6 +86,9 @@ struct StatusDot: View {
         Circle().fill(Theme.status(status)).frame(width: size, height: size)
             .overlay(Circle().stroke(Theme.status(status).opacity(pulse ? (on ? 0 : 0.6) : 0), lineWidth: 4).scaleEffect(on ? 2.2 : 1))
             .onAppear { if pulse { withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) { on = true } } }
+            // A fresh view when the agent starts or stops working, so the pulse
+            // starts with the work and never keeps running after it.
+            .id(pulse)
             .accessibilityLabel(Text(status))
     }
 }

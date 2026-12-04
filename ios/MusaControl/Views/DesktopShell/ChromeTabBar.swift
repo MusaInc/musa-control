@@ -56,8 +56,14 @@ struct ChromeTabBar: View {
                     .buttonStyle(.plain)
                     .hoverEffect(.highlight)
                     .padding(.leading, 4)
-                    .help("New agent desktop tab (⌘T)")
+                    .help("New agent tab (⌘T)")
                     .accessibilityIdentifier("tab.new")
+                    .contextMenu {
+                        // Straight to a session, using each agent's remembered model.
+                        Button { quickOpen("claude") } label: { Label("New Claude Code Tab", systemImage: "sparkles") }
+                        Button { quickOpen("codex") } label: { Label("New Codex Tab", systemImage: "cpu") }
+                        Button { quickOpen("gemini") } label: { Label("New Gemini Tab", systemImage: "wand.and.stars") }
+                    }
                 }
                 .padding(.top, 5)
                 .padding(.trailing, 8)
@@ -123,7 +129,7 @@ struct ChromeTabBar: View {
             }
             Button("Cancel", role: .cancel) { renamingTab = nil }
         }
-        .alert("Couldn't Terminate Session", isPresented: Binding(get: { closeError != nil }, set: { if !$0 { closeError = nil } })) {
+        .alert("Something Went Wrong", isPresented: Binding(get: { closeError != nil }, set: { if !$0 { closeError = nil } })) {
             Button("OK") { closeError = nil }
         } message: {
             Text(closeError ?? "")
@@ -135,31 +141,40 @@ struct ChromeTabBar: View {
     private func tabChip(_ tab: AgentDesktopTab, index: Int) -> some View {
         let isActive = store.activeTab?.id == tab.id
         let agent = app.agent(tab.sessionId)
-        let projectName = app.project(tab.projectId ?? agent?.project)?.name
         let isClosing = closingInProgress.contains(tab.id)
-        let titleText = tab.customTitle ?? projectName ?? agent?.title ?? shortAgentName(tab.agentType)
-        let status = agent?.status ?? "idle"
+        // Named after the conversation (or the user's own name for it), never a project.
+        let titleText = tab.customTitle ?? agent?.customTitle ?? agent?.title ?? "New session"
+        // No live process means it isn't working, whatever its last turn said.
+        let status: String = {
+            guard let a = agent else { return "idle" }
+            if !a.isLive && ["working", "approval", "idle", "paused"].contains(a.status) { return "ended" }
+            return a.status
+        }()
 
         return HStack(spacing: 7) {
-            // Agent identity icon
+            // Agent identity, with its status as a dot on the corner.
             Image(systemName: agentIcon(tab.agentType))
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(agentTint(tab.agentType))
-
-            // Working / approval status dot
-            StatusDot(status: status, size: 6.5)
+                .frame(width: 16, height: 16)
+                .overlay(alignment: .bottomTrailing) {
+                    StatusDot(status: status, size: 6.5)
+                        .padding(1.2)
+                        .background(isActive ? Theme.bg : Theme.surface, in: Circle())
+                        .offset(x: 4, y: 3)
+                }
 
             VStack(alignment: .leading, spacing: 0) {
                 Text(titleText)
                     .font(.system(size: 12, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? Theme.text : Theme.textDim)
                     .lineLimit(1)
-                Text(tabSubtitle(agentType: tab.agentType, projectName: projectName, titleText: titleText, status: status))
+                Text(tabSubtitle(agentType: tab.agentType, agent: agent, status: status))
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(status == "approval" ? Theme.yellow : Theme.textFaint)
-                    .lineLimit(1)
+                    .lineLimit(1).truncationMode(.middle)
             }
-            .frame(minWidth: 72, maxWidth: 165, alignment: .leading)
+            .frame(width: isActive ? 150 : 128, alignment: .leading)
 
             if isClosing {
                 ProgressView()
@@ -196,14 +211,11 @@ struct ChromeTabBar: View {
         .onTapGesture {
             store.selectTab(tab.id)
             app.focusedAgent = tab.sessionId
-            if let pid = tab.projectId ?? agent?.project {
-                app.filesProject = pid
-            }
         }
         .contextMenu {
             Button {
                 renamingTab = tab
-                renameText = tab.customTitle ?? agent?.title ?? titleText
+                renameText = titleText
             } label: { Label("Rename Tab…", systemImage: "pencil") }
 
             if index > 0 {
@@ -233,6 +245,16 @@ struct ChromeTabBar: View {
             } label: { Label("Close Tab & End Session", systemImage: "xmark.circle") }
         }
         .accessibilityIdentifier("tab.\(tab.id)")
+    }
+
+    private func quickOpen(_ agent: String) {
+        let d = UserDefaults.standard
+        let model = d.string(forKey: "newTab.model.\(agent)").flatMap { $0.isEmpty ? nil : $0 }
+        d.set(agent, forKey: "newTab.agent")
+        Task {
+            do { try await app.openNewAgentTab(agent: agent, model: model, effort: nil) }
+            catch { closeError = error.localizedDescription }
+        }
     }
 
     // MARK: - Strict Session Lifecycle Closure
@@ -286,11 +308,18 @@ struct ChromeTabBar: View {
         }
     }
 
-    private func tabSubtitle(agentType: String, projectName: String?, titleText: String, status: String) -> String {
+    /// "Claude · Working", or "Claude · repo-name" / "Claude · ~/folder" when idle.
+    private func tabSubtitle(agentType: String, agent: Agent?, status: String) -> String {
         let name = shortAgentName(agentType)
-        if status == "approval" { return "\(name) · Needs approval" }
-        if status == "working" { return "\(name) · Working" }
-        if let projectName, projectName != titleText { return "\(name) · \(projectName)" }
+        switch status {
+        case "approval": return "\(name) · Needs approval"
+        case "working": return "\(name) · Working"
+        case "paused": return "\(name) · Paused"
+        case "ended": return "\(name) · Ended"
+        default: break
+        }
+        if let repo = agent?.repo { return "\(name) · \(repo.name)" }
+        if let dir = agent?.workdir ?? agent?.cwd { return "\(name) · \(PathText.tilde(dir, home: app.homePath))" }
         return name
     }
 }
@@ -318,109 +347,99 @@ private struct TabDropDelegate: DropDelegate {
     }
 }
 
-// MARK: - New Agent Desktop Tab Sheet
+// MARK: - New Agent Tab
 
+/// A new tab is a new, independent agent session — like opening a terminal.
+/// Only the agent and model are chosen (both remembered); the session starts in
+/// the account's home directory and goes wherever the conversation takes it.
 struct NewDesktopTabSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedAgent: String = "claude"
-    @State private var selectedProject: String = ""
-    @State private var selectedModel: String = ""
-    @State private var selectedEffort: String = ""
+    @AppStorage("newTab.agent") private var selectedAgent: String = "claude"
+    @AppStorage("newTab.model.claude") private var claudeModel: String = ""
+    @AppStorage("newTab.model.codex") private var codexModel: String = ""
+    @AppStorage("newTab.model.gemini") private var geminiModel: String = ""
+    @AppStorage("newTab.effort") private var selectedEffort: String = ""
     @State private var initialPrompt: String = ""
     @State private var launching = false
     @State private var errorMessage: String? = nil
+    @FocusState private var promptFocused: Bool
 
-    private var catalog: ProviderModelCatalog? {
-        app.providerModels[selectedAgent]
-    }
+    private var catalog: ProviderModelCatalog? { app.providerModels[selectedAgent] }
 
-    private var recentHistorical: [Agent] {
-        app.agents.filter { !$0.isArchived && !$0.isLive && $0.sessionId != nil }.prefix(6).map { $0 }
+    private var modelBinding: Binding<String> {
+        Binding(
+            get: {
+                let stored = selectedAgent == "codex" ? codexModel : selectedAgent == "gemini" ? geminiModel : claudeModel
+                if let models = catalog?.models, !models.isEmpty, !models.contains(where: { $0.id == stored }) {
+                    return catalog?.defaultModel ?? models[0].id
+                }
+                return stored
+            },
+            set: { v in
+                switch selectedAgent {
+                case "codex": codexModel = v
+                case "gemini": geminiModel = v
+                default: claudeModel = v
+                }
+            }
+        )
     }
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("AI Developer") {
-                    Picker("Agent", selection: $selectedAgent) {
-                        Label("Claude Code", systemImage: "sparkles").tag("claude")
-                        Label("Codex", systemImage: "cpu").tag("codex")
-                        Label("Gemini / Antigravity", systemImage: "wand.and.stars").tag("gemini")
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: selectedAgent) { _, _ in syncModelDefaults() }
-
-                    if let models = catalog?.models, !models.isEmpty {
-                        Picker("Model", selection: $selectedModel) {
-                            ForEach(models) { m in
-                                Text(m.label).tag(m.id)
-                            }
-                        }
-                    }
-
-                    if let efforts = catalog?.efforts, !efforts.isEmpty {
-                        Picker("Effort", selection: $selectedEffort) {
-                            ForEach(efforts, id: \.self) { e in
-                                Text(e.capitalized).tag(e)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                    }
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 8) {
+                    agentChoice("claude", "Claude Code", "sparkles")
+                    agentChoice("codex", "Codex", "cpu")
+                    agentChoice("gemini", "Gemini", "wand.and.stars")
                 }
 
-                Section("Project Directory") {
-                    if app.projects.isEmpty {
-                        Text("No projects discovered on this server.")
-                            .foregroundStyle(Theme.textFaint)
-                    } else {
-                        Picker("Project", selection: $selectedProject) {
-                            ForEach(app.projects) { p in
-                                Label(p.name, systemImage: p.icon).tag(p.id)
+                if let models = catalog?.models, !models.isEmpty {
+                    HStack(spacing: 10) {
+                        Text("Model").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.textDim)
+                        Picker("Model", selection: modelBinding) {
+                            ForEach(models) { m in Text(m.label).tag(m.id) }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("newtab.model")
+                        Spacer(minLength: 8)
+                        if let efforts = catalog?.efforts, !efforts.isEmpty {
+                            Picker("Effort", selection: $selectedEffort) {
+                                Text("Default effort").tag("")
+                                ForEach(efforts, id: \.self) { e in Text(e.capitalized).tag(e) }
                             }
+                            .pickerStyle(.menu)
                         }
                     }
                 }
 
-                Section("Initial Task (Optional)") {
-                    TextField("Tell the agent what to build, inspect, or fix…", text: $initialPrompt, axis: .vertical)
-                        .lineLimit(3...6)
+                TextField("Message (optional) — or just open the tab and type there", text: $initialPrompt, axis: .vertical)
+                    .lineLimit(2...6)
+                    .font(.system(size: 14))
+                    .padding(10)
+                    .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .focused($promptFocused)
+                    .submitLabel(.go)
+                    .onSubmit { Task { await launch() } }
+                    .accessibilityIdentifier("newtab.prompt")
+
+                HStack(spacing: 6) {
+                    Image(systemName: "house").font(.system(size: 11))
+                    Text("Starts in your home folder and can work anywhere your account can.")
+                        .font(.system(size: 12))
                 }
+                .foregroundStyle(Theme.textFaint)
 
                 if let errorMessage {
-                    Section {
-                        Text(errorMessage).foregroundStyle(Theme.red).font(Theme.caption)
-                    }
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
+                        .font(Theme.caption).foregroundStyle(Theme.red)
                 }
-
-                if !recentHistorical.isEmpty {
-                    Section("Resume Previous Session (Starts Fresh Process)") {
-                        ForEach(recentHistorical) { hist in
-                            Button {
-                                Task { await resumeHistorical(hist) }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "arrow.clockwise.circle")
-                                        .foregroundStyle(Theme.accent)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(hist.title)
-                                            .font(.system(size: 13.5, weight: .medium))
-                                            .foregroundStyle(Theme.text)
-                                            .lineLimit(1)
-                                        Text("\(hist.agentName) · \(app.project(hist.project)?.name ?? hist.project ?? "Workspace")")
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(Theme.textFaint)
-                                    }
-                                    Spacer()
-                                }
-                            }
-                            .disabled(launching)
-                        }
-                    }
-                }
+                Spacer(minLength: 0)
             }
-            .navigationTitle("New Agent Desktop")
+            .padding(20)
+            .navigationTitle("New Agent Tab")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -428,92 +447,48 @@ struct NewDesktopTabSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
-                        Task { await launchNewDesktop() }
+                        Task { await launch() }
                     } label: {
-                        if launching {
-                            ProgressView()
-                        } else {
-                            Text("Open Desktop").fontWeight(.semibold)
-                        }
+                        if launching { ProgressView() } else { Text("Open").fontWeight(.semibold) }
                     }
-                    .disabled(launching || selectedProject.isEmpty)
+                    .disabled(launching)
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("newtab.open")
                 }
-            }
-            .onAppear {
-                if selectedProject.isEmpty {
-                    selectedProject = app.activeProjectId ?? app.projects.first?.id ?? ""
-                }
-                syncModelDefaults()
             }
         }
-        .frame(minWidth: 520, minHeight: 520)
+        .presentationDetents([.height(360), .medium])
+        .frame(minWidth: Device.isPhone ? nil : 480)
     }
 
-    private func syncModelDefaults() {
-        selectedModel = catalog?.defaultModel ?? catalog?.models.first?.id ?? ""
-        selectedEffort = catalog?.defaultEffort ?? catalog?.efforts.first ?? ""
-    }
-
-    private func launchNewDesktop() async {
-        launching = true
-        errorMessage = nil
-        defer { launching = false }
-
-        var payload: [String: Any] = [
-            "agent": selectedAgent,
-            "project": selectedProject,
-            "runtime": "structured",
-            "allowDuplicate": true,
-        ]
-        if !selectedModel.isEmpty { payload["model"] = selectedModel }
-        if !selectedEffort.isEmpty { payload["effort"] = selectedEffort }
-        let trimmed = initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { payload["prompt"] = trimmed }
-
-        do {
-            let res = try await app.client.send("POST", "/api/agents", payload, as: LaunchResult.self)
-            await app.refreshAgents()
-            if let key = res.sessionKey {
-                if let launched = app.agent(key) {
-                    app.desktopTabs.openOrSelectTab(for: launched)
-                } else {
-                    let placeholder = AgentDesktopTab(
-                        sessionId: key,
-                        projectId: selectedProject,
-                        agentType: selectedAgent,
-                        model: selectedModel.isEmpty ? nil : selectedModel
-                    )
-                    app.desktopTabs.tabs.append(placeholder)
-                    app.desktopTabs.activeTabId = placeholder.id
-                }
-                app.focusedAgent = key
-                app.filesProject = selectedProject
-                Task { _ = try? await app.client.send("POST", "/api/projects/\(selectedProject)/watch", ["minutes": 60], as: WatchState.self) }
-            }
-            dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
+    private func agentChoice(_ id: String, _ title: String, _ icon: String) -> some View {
+        let on = selectedAgent == id
+        return Button {
+            selectedAgent = id
+            if !(catalog?.efforts ?? []).contains(selectedEffort) { selectedEffort = "" }
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.system(size: 13.5, weight: on ? .semibold : .medium))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .frame(height: 38)
+                .foregroundStyle(on ? Theme.onAccent : Theme.text)
+                .background(on ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("newtab.agent.\(id)")
     }
 
-    private func resumeHistorical(_ hist: Agent) async {
-        guard let sid = hist.sessionId, let proj = hist.project ?? app.projects.first?.id else { return }
+    private func launch() async {
+        guard !launching else { return }
         launching = true
         errorMessage = nil
         defer { launching = false }
         do {
-            let res = try await app.client.send("POST", "/api/agents", [
-                "agent": hist.agent,
-                "project": proj,
-                "resume": sid,
-                "runtime": "structured",
-                "allowDuplicate": true,
-            ], as: LaunchResult.self)
-            await app.refreshAgents()
-            if let key = res.sessionKey, let agent = app.agent(key) {
-                app.desktopTabs.openOrSelectTab(for: agent)
-                app.focusedAgent = key
-            }
+            let model = modelBinding.wrappedValue
+            try await app.openNewAgentTab(agent: selectedAgent, model: model.isEmpty ? nil : model,
+                                          effort: selectedEffort.isEmpty ? nil : selectedEffort,
+                                          prompt: initialPrompt)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

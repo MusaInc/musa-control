@@ -68,7 +68,8 @@ def agent(id, kind, title, project, status, text, ago, approval=None, tmux=None,
             "mode": "interactive", "tmux": {"session": tmux, "target": tmux} if tmux else None, "managed": {"id": "m", "tmux": tmux} if tmux else None,
             "controllable": bool(tmux), "approval": approval,
             "counts": {"edits": counts[0], "commands": counts[1], "images": counts[2], "errors": counts[3]},
-            "lastEvent": {"kind": "agent.edit", "title": "Edited swing_camera.gd", "ts": now - ago * 1000, "follow": None}}
+            "lastEvent": {"kind": "agent.edit", "title": "Edited swing_camera.gd", "ts": now - ago * 1000, "follow": None},
+            "workdir": P, "repo": {"id": project, "name": project, "path": P, "github": None} if status != "ended" else None}
 
 agents = [
     agent("claude:sample-1", "claude", "Sample: smooth the swing camera", "cityswing", "approval", "Do you want to proceed?", 60, approval, "mc-claude-cityswing-a1b2"),

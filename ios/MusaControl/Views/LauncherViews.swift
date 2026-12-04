@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// Start Claude Code or Codex in a project. Runs as an interactive session
-/// in its own tmux session on the server, with the agent's normal permission
-/// prompts — answered from the app's approval cards.
+/// Start a new agent conversation. It starts in the home folder (or a chosen
+/// folder) and can work anywhere the account can, with the agent's normal
+/// permission prompts — answered from the app's approval cards.
 struct AgentLauncher: View {
     let initialProject: String?
     @Environment(AppModel.self) private var app
@@ -68,9 +68,9 @@ struct AgentLauncher: View {
                 Spacer()
                 Button { launch(allowDuplicate: false) } label: {
                     HStack { if busy { ProgressView().controlSize(.small) }; Text(startLabel).font(.system(size: 14, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8) }
-                        .padding(.horizontal, 22).frame(maxWidth: Device.isPhone ? CGFloat.infinity : nil).frame(height: 38).background(project == nil ? Theme.hover : Theme.accent, in: RoundedRectangle(cornerRadius: 9)).foregroundStyle(Theme.onAccent)
+                        .padding(.horizontal, 22).frame(maxWidth: Device.isPhone ? CGFloat.infinity : nil).frame(height: 38).background(Theme.accent, in: RoundedRectangle(cornerRadius: 9)).foregroundStyle(Theme.onAccent)
                 }
-                .buttonStyle(.plain).disabled(project == nil || busy).keyboardShortcut(.return, modifiers: .command)
+                .buttonStyle(.plain).disabled(busy).keyboardShortcut(.return, modifiers: .command)
                 .accessibilityIdentifier("launcher.start")
             }
         }
@@ -78,7 +78,7 @@ struct AgentLauncher: View {
         .frame(maxHeight: Device.isPhone ? CGFloat.infinity : nil, alignment: .top)
         .background(Theme.surface)
         .onAppear {
-            project = initialProject ?? app.activeProjectId
+            project = initialProject
             if hosted { agent = "codex" }
             if agent == "gemini" && mode == "unattended" { mode = "default" }
             syncDefaultsForAgent()
@@ -124,10 +124,23 @@ struct AgentLauncher: View {
         }.pickerStyle(.menu)
     }
 
+    /// Where it starts: home by default; a project only sets the start folder.
     var runsIn: some View {
         HStack {
-            Text("Runs in").font(Theme.label).foregroundStyle(Theme.textDim)
-            ProjectPicker(selection: $project)
+            Text("Starts in").font(Theme.label).foregroundStyle(Theme.textDim)
+            Menu {
+                Button { project = nil } label: { Label("Home folder", systemImage: project == nil ? "checkmark" : "house") }
+                Divider()
+                ForEach(app.projects.filter { !$0.isBuiltin }) { p in
+                    Button { project = p.id } label: {
+                        if project == p.id { Label(p.name, systemImage: "checkmark") } else { Label(p.name, systemImage: p.icon) }
+                    }
+                }
+            } label: {
+                Label(app.project(project)?.name ?? "Home folder", systemImage: project == nil ? "house" : (app.project(project)?.icon ?? "folder"))
+                    .font(Theme.label).lineLimit(1)
+            }
+            .accessibilityIdentifier("launcher.startsIn")
         }
     }
 
@@ -151,17 +164,17 @@ struct AgentLauncher: View {
     }
 
     var startLabel: String {
-        guard let p = app.project(project) else { return "Choose a project" }
+        guard let p = app.project(project) else { return "Start \(providerName)" }
         return "Start \(providerName) in \(p.name)"
     }
 
     func launch(allowDuplicate: Bool) {
-        guard let project else { return }
         busy = true; error = nil; duplicate = nil; errorOutput = nil
         Task {
             defer { busy = false }
             do {
-                var body: [String: Any] = ["agent": agent, "project": project, "prompt": prompt, "mode": mode, "allowDuplicate": allowDuplicate, "runtime": runtime]
+                var body: [String: Any] = ["agent": agent, "prompt": prompt, "mode": mode, "allowDuplicate": allowDuplicate, "runtime": runtime]
+                if let project { body["project"] = project }
                 if !model.isEmpty { body["model"] = model }
                 if !effort.isEmpty { body["effort"] = effort }
                 let r = try await app.client.send("POST", "/api/agents", body, as: LaunchResult.self)

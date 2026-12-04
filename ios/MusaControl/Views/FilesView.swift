@@ -226,8 +226,16 @@ struct FileBrowser: View {
             } catch {}
         }
         .onChange(of: app.eventTick) { _, _ in
-            guard let e = app.liveEvents.last, e.project == projectId, e.kind == "file.changed" || e.kind == "agent.edit" else { return }
-            if let p = e.detail?["path"]?.string { recent.insert(app.locate(p)?.rel ?? p) }
+            guard let e = app.liveEvents.last, e.kind == "file.changed" || e.kind == "agent.edit" else { return }
+            let abs = e.detail?["path"]?.string
+            if isComputer {
+                // Whole machine: only changes inside the folder on screen matter.
+                guard let abs, let rel = Project.computer.relative(abs), rel.hasPrefix(dir.isEmpty ? "" : dir + "/") else { return }
+                recent.insert(rel)
+            } else {
+                guard e.project == projectId else { return }
+                if let abs { recent.insert(app.locate(abs)?.rel ?? abs) }
+            }
             Task { await load() }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { r in
@@ -262,14 +270,29 @@ struct FileBrowser: View {
         } message: { Text("It moves to the Musa Control trash on the server and can be restored from Settings → Trash.") }
     }
 
+    private var isComputer: Bool { projectId == Project.computerId }
+
     var breadcrumb: some View {
         HStack(spacing: 4) {
-            Button { files.browsePath[projectId] = "" } label: { Image(systemName: "house") }.buttonStyle(.plain)
-            ForEach(Array(dir.split(separator: "/").enumerated()), id: \.offset) { i, part in
-                Text("/").foregroundStyle(Theme.textFaint)
-                Button(String(part)) { files.browsePath[projectId] = dir.split(separator: "/").prefix(i + 1).joined(separator: "/") }.buttonStyle(.plain).lineLimit(1)
+            if isComputer {
+                // Whole machine: Home is a shortcut, the path starts at /.
+                Button { files.browsePath[projectId] = String(app.homePath.drop(while: { $0 == "/" })) } label: { Image(systemName: "house") }
+                    .buttonStyle(.plain).accessibilityLabel("Home folder")
+            } else {
+                Button { files.browsePath[projectId] = "" } label: { Image(systemName: "house") }.buttonStyle(.plain)
             }
-            Spacer()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    if isComputer {
+                        Button("/") { files.browsePath[projectId] = "" }.buttonStyle(.plain)
+                    }
+                    ForEach(Array(dir.split(separator: "/").enumerated()), id: \.offset) { i, part in
+                        if i > 0 || !isComputer { Text("/").foregroundStyle(Theme.textFaint) }
+                        Button(String(part)) { files.browsePath[projectId] = dir.split(separator: "/").prefix(i + 1).joined(separator: "/") }.buttonStyle(.plain).lineLimit(1)
+                    }
+                }
+            }
+            .defaultScrollAnchor(.trailing)
             Menu {
                 Button("New file") { createPath = dir.isEmpty ? "" : dir + "/"; creating = true }
                 Button { importing = true } label: { Label("Upload files", systemImage: "square.and.arrow.up") }
@@ -400,7 +423,7 @@ struct FileBrowser: View {
         searching = true
         defer { if !Task.isCancelled { searching = false } }
         do {
-            let response = try await app.client.get("/api/projects/\(projectId)/search", ["q": query, "mode": searchMode, "regex": String(regex), "caseSensitive": String(caseSensitive), "wholeWord": String(wholeWord), "includeIgnored": String(includeIgnored), "folder": folderFilter, "extension": extensionFilter], as: SearchResponse.self)
+            let response = try await app.client.get("/api/projects/\(projectId)/search", ["q": query, "mode": searchMode, "regex": String(regex), "caseSensitive": String(caseSensitive), "wholeWord": String(wholeWord), "includeIgnored": String(includeIgnored), "folder": folderFilter.isEmpty && isComputer ? dir : folderFilter, "extension": extensionFilter], as: SearchResponse.self)
             guard !Task.isCancelled else { return }
             results = response.results; files.matches[projectId] = response.results; error = nil; recentSearch = query
         } catch {

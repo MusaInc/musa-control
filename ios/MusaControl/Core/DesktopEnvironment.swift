@@ -244,6 +244,15 @@ final class AgentDesktopTab: Identifiable {
     /// Normalized dock icon centers reported by the dock view for accurate mouse travel.
     var dockIconCenters: [DesktopAppKind: CGPoint] = [:]
 
+    /// The window area (above the dock) in points, reported by the desktop
+    /// view; background tabs keep the last size so their windows place well.
+    var windowArea: CGSize = CGSize(width: 1180, height: 680) {
+        didSet { if oldValue != windowArea { fitWindowsToArea() } }
+    }
+    var metrics: WindowLayout.Metrics { WindowLayout.Metrics(canvas: windowArea) }
+    /// Where a window being dragged would snap (drawn as a translucent preview).
+    var snapPreview: CGRect? = nil
+
     private var topZ: Double = 10
     private var mouseTask: Task<Void, Never>? = nil
 
@@ -300,10 +309,19 @@ final class AgentDesktopTab: Identifiable {
 
     // MARK: - Window Management
 
+    /// Rects of the other visible windows (for placement and magnets).
+    func otherRects(than kind: DesktopAppKind) -> [CGRect] {
+        windows.values.filter { $0.id != kind && $0.isOpen && !$0.isMinimized }.map(\.normalizedRect)
+    }
+
     func openApp(_ kind: DesktopAppKind, userInitiated: Bool) {
         if userInitiated && kind != .chat { takeManualControl() }
         topZ += 1
         if var existing = windows[kind] {
+            if !existing.isOpen && !existing.isMaximized {
+                // Reopening: back where it was if that's still free, else a free spot.
+                existing.normalizedRect = WindowLayout.place(preferred: existing.normalizedRect, others: otherRects(than: kind), metrics)
+            }
             existing.isOpen = true
             existing.isMinimized = false
             existing.zIndex = topZ
@@ -311,7 +329,7 @@ final class AgentDesktopTab: Identifiable {
         } else {
             windows[kind] = DesktopWindowState(
                 id: kind,
-                normalizedRect: kind.defaultNormalizedRect,
+                normalizedRect: WindowLayout.place(preferred: kind.defaultNormalizedRect, others: otherRects(than: kind), metrics),
                 zIndex: topZ,
                 isOpen: true
             )
@@ -348,12 +366,12 @@ final class AgentDesktopTab: Identifiable {
         topZ += 1
         win.zIndex = topZ
         if win.isMaximized {
-            win.normalizedRect = win.savedRectBeforeMaximize ?? kind.defaultNormalizedRect
+            win.normalizedRect = WindowLayout.clamp(win.savedRectBeforeMaximize ?? kind.defaultNormalizedRect, metrics)
             win.savedRectBeforeMaximize = nil
             win.isMaximized = false
         } else {
             win.savedRectBeforeMaximize = win.normalizedRect
-            win.normalizedRect = CGRect(x: 0.015, y: 0.015, width: 0.97, height: 0.93)
+            win.normalizedRect = metrics.bounds
             win.isMaximized = true
         }
         windows[kind] = win
@@ -384,16 +402,65 @@ final class AgentDesktopTab: Identifiable {
         focusedApp = kind
     }
 
-    func updateWindowRect(_ kind: DesktopAppKind, to rect: CGRect, userInitiated: Bool) {
-        if userInitiated { takeManualControl() }
+    /// Moving or resizing a window, optionally pulled onto nearby edges
+    /// (`magnet`). It always ends fully on-screen and at least minimum size.
+    /// Arranging windows is not taking over, so the agent keeps control.
+    func updateWindowRect(_ kind: DesktopAppKind, to rect: CGRect, userInitiated: Bool, magnet: Bool = false) {
         guard var win = windows[kind] else { return }
-        let clampedW = min(max(rect.width, 0.24), 0.98)
-        let clampedH = min(max(rect.height, 0.26), 0.95)
-        let clampedX = min(max(rect.origin.x, 0.005), max(0.005, 1.0 - clampedW - 0.005))
-        let clampedY = min(max(rect.origin.y, 0.005), max(0.005, 0.96 - clampedH))
-        win.normalizedRect = CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+        var r = WindowLayout.clamp(rect, metrics)
+        if magnet { r = WindowLayout.magnet(r, others: otherRects(than: kind), metrics) }
+        win.normalizedRect = r
         win.isMaximized = false
+        win.savedRectBeforeMaximize = nil
         windows[kind] = win
+    }
+
+    /// Snaps a window to half, quarter or full desktop.
+    func snap(_ kind: DesktopAppKind, to zone: WindowLayout.SnapZone) {
+        guard var win = windows[kind] else { return }
+        topZ += 1
+        if win.savedRectBeforeMaximize == nil { win.savedRectBeforeMaximize = win.normalizedRect }
+        win.normalizedRect = WindowLayout.rect(for: zone, metrics)
+        win.isMaximized = zone == .maximize
+        win.isMinimized = false
+        win.zIndex = topZ
+        windows[kind] = win
+        focusedApp = kind
+        snapPreview = nil
+    }
+
+    /// Tiles every visible window so none overlap: the chat keeps a column on
+    /// the left, the other apps share the rest (focused app first).
+    func arrangeWindows() {
+        fullscreenApp = nil
+        var visible = windows.values.filter { $0.isOpen && !$0.isMinimized }.sorted { $0.zIndex > $1.zIndex }.map(\.id)
+        guard !visible.isEmpty else { return }
+        let hasChat = visible.contains(.chat)
+        if hasChat { visible.removeAll { $0 == .chat }; visible.insert(.chat, at: 0) }
+        let rects = WindowLayout.tile(count: visible.count, leadColumn: hasChat && visible.count > 1, metrics)
+        for (kind, r) in zip(visible, rects) {
+            windows[kind]?.normalizedRect = r
+            windows[kind]?.isMaximized = false
+            windows[kind]?.savedRectBeforeMaximize = nil
+        }
+    }
+
+    /// ⌘` — bring the next visible window to the front.
+    func cycleFocus() {
+        let visible = openWindowsSorted.map(\.id)
+        guard visible.count > 1, let current = focusedApp, let i = visible.firstIndex(of: current) else {
+            if let first = openWindowsSorted.first?.id { focusWindow(first, userInitiated: false) }
+            return
+        }
+        focusWindow(visible[(i + visible.count - 1) % visible.count], userInitiated: false)
+    }
+
+    /// Keeps every window fully visible after a rotation or Split View resize.
+    func fitWindowsToArea() {
+        for (kind, win) in windows {
+            let r = win.isMaximized ? metrics.bounds : WindowLayout.clamp(win.normalizedRect, metrics)
+            if r != win.normalizedRect { windows[kind]?.normalizedRect = r }
+        }
     }
 
     // MARK: - Agent Control vs Manual Control
@@ -538,6 +605,8 @@ final class AgentDesktopTab: Identifiable {
             topZ = max(topZ, (saved.windows.map(\.zIndex).max() ?? 10) + 1)
         }
         focusedApp = saved.focusedApp ?? focusedApp
+        // A layout saved on another orientation or screen comes back on-screen.
+        fitWindowsToArea()
     }
 
     private func defaultDockPoint(for app: DesktopAppKind) -> CGPoint {
@@ -546,7 +615,7 @@ final class AgentDesktopTab: Identifiable {
         let span: CGFloat = 0.52
         let startX: CGFloat = (1.0 - span) / 2.0
         let step = span / CGFloat(max(1, all.count - 1))
-        return CGPoint(x: startX + CGFloat(idx) * step, y: 0.95)
+        return CGPoint(x: startX + CGFloat(idx) * step, y: 1.06)
     }
 
     private func targetPoint(inside rect: CGRect, for action: LiveAction) -> CGPoint {

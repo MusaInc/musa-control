@@ -11,7 +11,6 @@ struct VirtualDesktopView: View {
     @State private var canvasSize: CGSize = CGSize(width: 1100, height: 740)
 
     private var agent: Agent? { app.agent(tab.sessionId) }
-    private var project: Project? { app.project(tab.projectId ?? agent?.project) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,237 +27,65 @@ struct VirtualDesktopView: View {
         }
     }
 
-    // MARK: - Translucent Top Menu Bar
+    // MARK: - Compact Top Menu Bar
+
+    /// Where the agent is working right now: its repository, else its folder.
+    private var placeText: String? {
+        guard let agent else { return nil }
+        if let r = agent.repo { return r.name }
+        guard let dir = agent.workdir ?? agent.cwd else { return nil }
+        return PathText.tilde(dir, home: app.homePath)
+    }
 
     private var desktopMenuBar: some View {
         HStack(spacing: 10) {
-            // Active app name & wallpaper menu
-            Menu {
-                ForEach(DesktopAppKind.allCases) { kind in
-                    Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            tab.openApp(kind, userInitiated: true)
-                        }
-                    } label: {
-                        Label(kind.title, systemImage: kind.icon)
-                    }
-                }
-                Divider()
-                Menu("Wallpaper") {
-                    ForEach(DesktopWallpaper.allCases) { w in
-                        Button {
-                            tab.wallpaper = w
-                        } label: {
-                            HStack {
-                                Text(w.title)
-                                if tab.wallpaper == w { Image(systemName: "checkmark") }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: (tab.fullscreenApp ?? tab.focusedApp ?? .code).icon)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                    Text((tab.fullscreenApp ?? tab.focusedApp ?? .code).title)
-                        .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(Theme.text)
-                }
-            }
-            .buttonStyle(.plain)
+            appMenu
 
-            if let project {
-                Text("·")
-                    .foregroundStyle(Theme.textFaint)
-                Label(project.name, systemImage: project.icon)
+            if let placeText {
+                Label(placeText, systemImage: agent?.repo != nil ? "arrow.triangle.branch" : "folder")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Theme.textDim)
-                    .lineLimit(1)
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: 220, alignment: .leading)
+                    .accessibilityIdentifier("desktop.place")
             }
 
             if tab.fullscreenApp != nil {
                 Button {
                     withAnimation(.snappy(duration: 0.22)) { tab.fullscreenApp = nil }
                 } label: {
-                    Label("Exit Fullscreen", systemImage: "arrow.down.right.and.arrow.up.left")
+                    Label("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
+                        .padding(.horizontal, 8).padding(.vertical, 2.5)
                         .background(Theme.accent.opacity(0.14), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
 
             Spacer(minLength: 8)
-
-            // Center: Approval alert or live activity ticker
-            if let approval = agent?.approval {
-                Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        tab.openApp(.chat, userInitiated: true)
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                        Text("Approval needed: \(approval.question)")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(Theme.onAccent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 3)
-                    .background(Theme.yellow, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            } else if let act = tab.engine.currentAction {
-                HStack(spacing: 6) {
-                    Text(act.agentLabel)
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Theme.onAccent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Theme.accent, in: Capsule())
-                    Text(act.title)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Theme.textDim)
-                        .lineLimit(1)
-                    Text(act.origin.badge)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(act.origin == .liveStream ? Theme.green : Theme.textFaint)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background((act.origin == .liveStream ? Theme.green : Theme.textFaint).opacity(0.14), in: Capsule())
-                }
-                .frame(maxWidth: 380)
-            }
-
+            activityIndicator
+                .layoutPriority(-1)
             Spacer(minLength: 8)
 
-            // Right: Agent Control vs Manual Control + Follow Agent + Speed + History + Chat shortcut
             HStack(spacing: 6) {
-                if let agent {
-                    AgentStatusBadge(agent: agent)
-                }
-                if tab.controlMode == .manual {
-                    Button {
-                        withAnimation(.snappy(duration: 0.22)) { tab.returnToAgentControl() }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "cursorarrow.motionlines")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(tab.engine.queuedCount > 0 ? "Follow Agent (\(tab.engine.queuedCount))" : "Follow Agent")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .foregroundStyle(Theme.onAccent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 3.5)
-                        .background(Theme.accent, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("desktop.follow.agent")
-                } else {
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) { tab.takeManualControl() }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Circle().fill(Theme.green).frame(width: 6.5, height: 6.5)
-                            Text("Agent Control")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(Theme.text)
-                            Image(systemName: "pause.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(Theme.textDim)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3.5)
-                        .background(Theme.green.opacity(0.14), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Pause automatic desktop control (agent keeps running)")
-                    .accessibilityIdentifier("desktop.agent.control")
-                }
-
-                // History stepper
-                if tab.engine.history.count > 1 {
-                    HStack(spacing: 1) {
-                        Button {
-                            tab.takeManualControl()
-                            tab.engine.stepBack()
-                            if let act = tab.engine.currentAction {
-                                tab.openApp(DesktopAppKind.forSurface(act.surface), userInitiated: false)
-                            }
-                        } label: {
-                            Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold)).frame(width: 20, height: 22)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!tab.engine.canStepBack)
-                        .foregroundStyle(tab.engine.canStepBack ? Theme.text : Theme.textFaint.opacity(0.35))
-
-                        Text("\(max(1, tab.engine.historyIndex + 1))/\(tab.engine.history.count)")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Theme.textDim)
-
-                        Button {
-                            tab.engine.stepForward()
-                            if let act = tab.engine.currentAction {
-                                tab.openApp(DesktopAppKind.forSurface(act.surface), userInitiated: false)
-                            }
-                        } label: {
-                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).frame(width: 20, height: 22)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!tab.engine.canStepForward)
-                        .foregroundStyle(tab.engine.canStepForward ? Theme.text : Theme.textFaint.opacity(0.35))
-                    }
-                    .padding(.horizontal, 4)
-                    .background(Theme.raised.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
-                }
-
-                // Speed selector
-                Menu {
-                    ForEach(PlaybackSpeed.allCases) { s in
-                        Button {
-                            tab.engine.speed = s
-                        } label: {
-                            HStack {
-                                Text(s.label)
-                                if tab.engine.speed == s { Image(systemName: "checkmark") }
-                            }
-                        }
-                    }
-                } label: {
-                    Text(tab.engine.speed.label)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Theme.textDim)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Theme.raised.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
-                }
-
-                // Persistent Agent Chat shortcut
+                controlToggle
+                if tab.controlMode == .manual || tab.engine.queuedCount > 0 { historyStepper }
                 Button {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        tab.openApp(.chat, userInitiated: true)
+                        tab.focusWindow(.chat, userInitiated: false)
                     }
                 } label: {
                     Image(systemName: "bubble.left.and.bubble.right.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(tab.focusedApp == .chat ? Theme.accent : Theme.textDim)
-                        .frame(width: 26, height: 24)
+                        .frame(width: 30, height: 26)
                         .background(tab.focusedApp == .chat ? Theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
-                .help("Open Agent Chat")
-
-                // Live clock
-                TimelineView(.periodic(from: .now, by: 30)) { ctx in
-                    Text(ctx.date, format: .dateTime.hour().minute())
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Theme.textDim)
-                }
+                .hoverEffect(.highlight)
+                .help("Agent Chat")
+                .accessibilityLabel("Agent Chat")
             }
         }
         .padding(.horizontal, 12)
@@ -267,12 +94,174 @@ struct VirtualDesktopView: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line.opacity(0.7)).frame(height: 0.75) }
     }
 
+    private var appMenu: some View {
+        Menu {
+            ForEach(DesktopAppKind.allCases) { kind in
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { tab.openApp(kind, userInitiated: true) }
+                } label: { Label(kind.title, systemImage: kind.icon) }
+            }
+            Divider()
+            Button {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { tab.arrangeWindows() }
+            } label: { Label("Arrange Windows", systemImage: "rectangle.3.group") }
+            Menu("Playback Speed") {
+                ForEach(PlaybackSpeed.allCases) { sp in
+                    Button { tab.engine.speed = sp } label: {
+                        if tab.engine.speed == sp { Label(sp.label, systemImage: "checkmark") } else { Text(sp.label) }
+                    }
+                }
+            }
+            Menu("Wallpaper") {
+                ForEach(DesktopWallpaper.allCases) { w in
+                    Button { tab.wallpaper = w } label: {
+                        if tab.wallpaper == w { Label(w.title, systemImage: "checkmark") } else { Text(w.title) }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: (tab.fullscreenApp ?? tab.focusedApp ?? .chat).icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                Text((tab.fullscreenApp ?? tab.focusedApp ?? .chat).title)
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("desktop.appmenu")
+    }
+
+    /// One indicator: an approval request, else what the agent is doing now
+    /// (only while it really works), else what it did last.
+    @ViewBuilder private var activityIndicator: some View {
+        if let approval = agent?.approval {
+            Button {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { tab.focusWindow(.chat, userInitiated: false) }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "hand.raised.fill").font(.system(size: 10.5))
+                    Text("Needs approval: \(approval.question)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Theme.onAccent)
+                .padding(.horizontal, 10).padding(.vertical, 3)
+                .background(Theme.yellow, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("desktop.approval")
+        } else if let act = tab.engine.currentAction {
+            let working = agent?.status == "working"
+            let replaying = tab.controlMode == .manual && !tab.engine.isAtLatest
+            HStack(spacing: 6) {
+                if replaying {
+                    badge("Replay", Theme.textDim)
+                } else if working {
+                    badge(act.origin == .liveStream ? "Live" : "Now", Theme.green)
+                }
+                Text(working || replaying ? act.title : "Last: \(act.title)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(working ? Theme.textDim : Theme.textFaint)
+                    .lineLimit(1).truncationMode(.tail)
+            }
+            .frame(maxWidth: 420)
+            .accessibilityIdentifier("desktop.activity")
+        }
+    }
+
+    private func badge(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .bold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5).padding(.vertical, 1.5)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+
+    /// Agent Control (the desktop follows the agent) ⇄ Manual (it doesn't).
+    @ViewBuilder private var controlToggle: some View {
+        if tab.controlMode == .manual {
+            Button {
+                withAnimation(.snappy(duration: 0.22)) { tab.returnToAgentControl() }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "cursorarrow.motionlines").font(.system(size: 11, weight: .semibold))
+                    Text(tab.engine.queuedCount > 0 ? "Follow Agent (\(tab.engine.queuedCount))" : "Follow Agent")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Theme.onAccent)
+                .padding(.horizontal, 10).padding(.vertical, 3.5)
+                .background(Theme.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Let the desktop follow the agent again (⌃⌘L)")
+            .accessibilityIdentifier("desktop.follow.agent")
+        } else {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { tab.takeManualControl() }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "cursorarrow.rays").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.green)
+                    Text("Following")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9).padding(.vertical, 3.5)
+                .background(Theme.green.opacity(0.13), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("The desktop follows the agent. Tap to take manual control (⌃⌘P); the agent keeps working.")
+            .accessibilityIdentifier("desktop.agent.control")
+        }
+    }
+
+    private var historyStepper: some View {
+        HStack(spacing: 1) {
+            Button {
+                tab.takeManualControl()
+                tab.engine.stepBack()
+                if let act = tab.engine.currentAction { tab.openApp(DesktopAppKind.forSurface(act.surface), userInitiated: false) }
+            } label: {
+                Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold)).frame(width: 22, height: 24)
+            }
+            .buttonStyle(.plain)
+            .disabled(!tab.engine.canStepBack)
+            .foregroundStyle(tab.engine.canStepBack ? Theme.text : Theme.textFaint.opacity(0.35))
+            .accessibilityLabel("Previous step")
+
+            Text("\(max(1, tab.engine.historyIndex + 1))/\(max(1, tab.engine.history.count))")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Theme.textDim)
+
+            Button {
+                tab.engine.stepForward()
+                if let act = tab.engine.currentAction { tab.openApp(DesktopAppKind.forSurface(act.surface), userInitiated: false) }
+            } label: {
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).frame(width: 22, height: 24)
+            }
+            .buttonStyle(.plain)
+            .disabled(!tab.engine.canStepForward)
+            .foregroundStyle(tab.engine.canStepForward ? Theme.text : Theme.textFaint.opacity(0.35))
+            .accessibilityLabel("Next step")
+        }
+        .padding(.horizontal, 3)
+        .background(Theme.raised.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
+    }
+
     // MARK: - Desktop Canvas (Wallpaper + Windows + Dock + Virtual Mouse)
+
+    /// Height kept clear for the dock below the windows.
+    static let dockReserve: CGFloat = 78
 
     private var desktopCanvas: some View {
         GeometryReader { geo in
             let size = geo.size
-            ZStack {
+            let area = CGSize(width: size.width, height: max(size.height - Self.dockReserve, 200))
+            ZStack(alignment: .topLeading) {
                 // 1. Premium native wallpaper
                 DesktopWallpaperView(wallpaper: tab.wallpaper)
                     .ignoresSafeArea(edges: .bottom)
@@ -303,17 +292,31 @@ struct VirtualDesktopView: View {
                             .padding(.vertical, 6)
                     }
                 } else {
+                    // Where a dragged window will snap.
+                    if let preview = tab.snapPreview {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Theme.accent.opacity(0.14))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.accent.opacity(0.5), lineWidth: 1.5))
+                            .frame(width: preview.width * area.width, height: preview.height * area.height)
+                            .offset(x: preview.minX * area.width, y: preview.minY * area.height)
+                            .allowsHitTesting(false)
+                            .zIndex(8_000)
+                    }
+
                     ForEach(tab.openWindowsSorted) { win in
                         DesktopWindowChrome(
                             window: win,
                             tab: tab,
-                            canvasSize: size,
+                            area: area,
                             isFocused: tab.focusedApp == win.id
                         ) {
                             DesktopAppContentView(kind: win.id, tab: tab)
                         }
                         .zIndex(win.zIndex)
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                        .transition(.asymmetric(
+                            insertion: .opacity.combined(with: .scale(scale: 0.94)),
+                            removal: .opacity.combined(with: .scale(scale: 0.3, anchor: .bottom))
+                        ))
                     }
 
                     // 3. Bottom translucent Application Dock
@@ -327,14 +330,18 @@ struct VirtualDesktopView: View {
 
                 // 4. Animated Virtual Mouse Pointer (never blocks real user touches)
                 if tab.controlMode == .agent && tab.mouse.isVisible {
-                    VirtualMouseOverlay(mouse: tab.mouse, canvasSize: size)
+                    VirtualMouseOverlay(mouse: tab.mouse, canvasSize: area)
                         .zIndex(10_000)
                         .allowsHitTesting(false)
                 }
             }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
             .coordinateSpace(name: "desktopCanvas")
-            .onAppear { canvasSize = size }
-            .onChange(of: size) { _, newSize in canvasSize = newSize }
+            .onAppear { canvasSize = size; if size.width >= 700 { tab.windowArea = area } }
+            .onChange(of: size) { _, newSize in
+                canvasSize = newSize
+                if newSize.width >= 700 { tab.windowArea = CGSize(width: newSize.width, height: max(newSize.height - Self.dockReserve, 200)) }
+            }
         }
         .clipped()
     }
@@ -353,43 +360,43 @@ struct VirtualDesktopView: View {
 private struct DesktopWindowChrome<Content: View>: View {
     let window: DesktopWindowState
     let tab: AgentDesktopTab
-    let canvasSize: CGSize
+    /// The window area above the dock, in points.
+    let area: CGSize
     let isFocused: Bool
     @ViewBuilder let content: () -> Content
+
+    typealias Edges = WindowEdges
 
     /// Live drag/resize deltas in points. The window's model rect is written
     /// once when the gesture ends, so dragging re-renders only this window and
     /// stays at display rate instead of invalidating the whole desktop per frame.
     @GestureState private var dragDelta: CGSize = .zero
-    @GestureState private var resizeDelta: CGSize = .zero
+    @GestureState private var resize: (edges: Edges, delta: CGSize)? = nil
+    @State private var lastZone: WindowLayout.SnapZone? = nil
 
-    private var usableHeight: CGFloat { max(canvasSize.height - 74, 240) }
+    private var metrics: WindowLayout.Metrics { WindowLayout.Metrics(canvas: area) }
 
-    private var frameRect: CGRect {
-        let usableH = usableHeight
-        let base = CGRect(
-            x: window.normalizedRect.origin.x * canvasSize.width,
-            y: window.normalizedRect.origin.y * usableH,
-            width: max(300, window.normalizedRect.width * canvasSize.width),
-            height: max(220, window.normalizedRect.height * usableH)
-        )
-        return CGRect(
-            x: base.minX + dragDelta.width,
-            y: base.minY + dragDelta.height,
-            width: max(300, base.width + resizeDelta.width),
-            height: max(220, base.height + resizeDelta.height)
-        )
+    /// The window's rect (normalized) with the gesture in progress applied.
+    private var liveRect: CGRect {
+        var r = window.normalizedRect
+        let w = max(area.width, 1), h = max(area.height, 1)
+        r.origin.x += dragDelta.width / w
+        r.origin.y += dragDelta.height / h
+        if let resize {
+            let dx = resize.delta.width / w, dy = resize.delta.height / h
+            if resize.edges.contains(.trailing) { r.size.width += dx }
+            if resize.edges.contains(.leading) {
+                let nw = max(r.width - dx, metrics.minSize.width)
+                r.origin.x = r.maxX - nw; r.size.width = nw
+            }
+            if resize.edges.contains(.bottom) { r.size.height += dy }
+        }
+        return WindowLayout.clamp(r, metrics)
     }
 
-    private func commit(move: CGSize = .zero, resize: CGSize = .zero) {
-        let w = max(canvasSize.width, 1), h = usableHeight
-        let r = window.normalizedRect
-        tab.updateWindowRect(window.id, to: CGRect(
-            x: r.origin.x + move.width / w,
-            y: r.origin.y + move.height / h,
-            width: r.width + resize.width / w,
-            height: r.height + resize.height / h
-        ), userInitiated: true)
+    private var frameRect: CGRect {
+        let r = liveRect
+        return CGRect(x: r.minX * area.width, y: r.minY * area.height, width: r.width * area.width, height: r.height * area.height)
     }
 
     var body: some View {
@@ -407,116 +414,188 @@ private struct DesktopWindowChrome<Content: View>: View {
                         Color.clear
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                withAnimation(.snappy(duration: 0.18)) { tab.focusWindow(window.id, userInitiated: true) }
+                                withAnimation(.snappy(duration: 0.18)) { tab.focusWindow(window.id, userInitiated: false) }
                             }
                     }
                 }
         }
         .frame(width: rect.width, height: rect.height)
         .background(Theme.bg)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(isFocused ? Theme.accent.opacity(0.45) : Theme.lineStrong.opacity(0.7), lineWidth: isFocused ? 1.25 : 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(isFocused ? Theme.lineStrong : Theme.line, lineWidth: 1)
         }
-        .shadow(color: Color.black.opacity(isFocused ? 0.34 : 0.18), radius: isFocused ? 24 : 12, y: isFocused ? 12 : 6)
-        .overlay(alignment: .bottomTrailing) {
-            resizeHandle
-        }
+        .shadow(color: Color.black.opacity(isFocused ? 0.26 : 0.10), radius: isFocused ? 22 : 8, y: isFocused ? 10 : 4)
+        .overlay { resizeHandles(size: rect.size) }
         .position(x: rect.midX, y: rect.midY)
     }
 
     private var titleBar: some View {
         HStack(spacing: 8) {
-            // macOS-inspired window controls
-            HStack(spacing: 7) {
-                windowButton(color: Color(red: 1.0, green: 0.37, blue: 0.34), icon: "xmark") {
+            // macOS-style window controls (larger hit targets than they look).
+            HStack(spacing: 2) {
+                windowButton(color: Color(red: 1.0, green: 0.37, blue: 0.34), icon: "xmark", label: "Close") {
                     withAnimation(.snappy(duration: 0.2)) { tab.closeApp(window.id, userInitiated: true) }
                 }
-                windowButton(color: Color(red: 1.0, green: 0.74, blue: 0.18), icon: "minus") {
-                    withAnimation(.snappy(duration: 0.2)) { tab.minimizeApp(window.id, userInitiated: true) }
+                windowButton(color: Color(red: 1.0, green: 0.74, blue: 0.18), icon: "minus", label: "Minimize") {
+                    withAnimation(.snappy(duration: 0.24)) { tab.minimizeApp(window.id, userInitiated: true) }
                 }
-                windowButton(color: Color(red: 0.16, green: 0.79, blue: 0.26), icon: "plus") {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) { tab.toggleMaximize(window.id, userInitiated: true) }
+                windowButton(color: Color(red: 0.16, green: 0.79, blue: 0.26), icon: window.isMaximized ? "arrow.down.right.and.arrow.up.left" : "plus", label: window.isMaximized ? "Restore" : "Maximize") {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.toggleMaximize(window.id, userInitiated: false) }
                 }
             }
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: window.id.icon)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(isFocused ? Theme.accent : Theme.textFaint)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isFocused ? Theme.textDim : Theme.textFaint)
                 Text(window.id.title)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(isFocused ? Theme.text : Theme.textDim)
+                    .lineLimit(1)
             }
+            .layoutPriority(-1)
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
-            Button {
-                withAnimation(.snappy(duration: 0.24)) { tab.toggleFullscreen(window.id, userInitiated: true) }
+            Menu {
+                Button { withAnimation(.snappy(duration: 0.24)) { tab.toggleFullscreen(window.id, userInitiated: false) } } label: {
+                    Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                Divider()
+                Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.snap(window.id, to: .left) } } label: { Label("Left Half", systemImage: "rectangle.lefthalf.filled") }
+                Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.snap(window.id, to: .right) } } label: { Label("Right Half", systemImage: "rectangle.righthalf.filled") }
+                Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.arrangeWindows() } } label: { Label("Arrange All Windows", systemImage: "rectangle.3.group") }
             } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 10.5, weight: .semibold))
+                Image(systemName: "rectangle.split.2x1")
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Theme.textFaint)
-                    .frame(width: 24, height: 24)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help("Fullscreen \(window.id.title)")
+            .accessibilityLabel("Window layout")
         }
-        .padding(.horizontal, 12)
-        .frame(height: 36)
-        .background(.ultraThinMaterial)
+        .padding(.leading, 6)
+        .padding(.trailing, 2)
+        .frame(height: 32)
+        .background(isFocused ? Theme.surface : Theme.raised)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 0.75) }
         .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 2)
+            DragGesture(minimumDistance: 3, coordinateSpace: .named("desktopCanvas"))
                 .updating($dragDelta) { value, state, _ in state = value.translation }
-                .onChanged { _ in
-                    if !isFocused { tab.focusWindow(window.id, userInitiated: true) }
+                .onChanged { value in
+                    if !isFocused { tab.focusWindow(window.id, userInitiated: false) }
+                    let zone = WindowLayout.snapZone(pointer: pointer(value.location), metrics)
+                    if zone != lastZone {
+                        lastZone = zone
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            tab.snapPreview = zone.map { WindowLayout.rect(for: $0, metrics) }
+                        }
+                    }
                 }
-                .onEnded { value in commit(move: value.translation) }
+                .onEnded { value in
+                    let zone = WindowLayout.snapZone(pointer: pointer(value.location), metrics)
+                    lastZone = nil
+                    if let zone {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.snap(window.id, to: zone) }
+                    } else {
+                        tab.snapPreview = nil
+                        commit(move: value.translation)
+                    }
+                }
         )
         .onTapGesture(count: 2) {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
-                tab.toggleMaximize(window.id, userInitiated: true)
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                tab.toggleMaximize(window.id, userInitiated: false)
             }
         }
     }
 
-    private func windowButton(color: Color, icon: String, action: @escaping () -> Void) -> some View {
+    /// A point in the desktop canvas, normalized to the window area.
+    private func pointer(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: p.x / max(area.width, 1), y: p.y / max(area.height, 1))
+    }
+
+    private func commit(move: CGSize) {
+        let w = max(area.width, 1), h = max(area.height, 1)
+        var r = window.normalizedRect
+        r.origin.x += move.width / w
+        r.origin.y += move.height / h
+        tab.updateWindowRect(window.id, to: r, userInitiated: true, magnet: true)
+    }
+
+    private func windowButton(color: Color, icon: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Circle()
                 .fill(isFocused ? color : Theme.textFaint.opacity(0.35))
                 .frame(width: 12, height: 12)
                 .overlay {
                     Image(systemName: icon)
-                        .font(.system(size: 7, weight: .bold))
+                        .font(.system(size: 6.5, weight: .bold))
                         .foregroundStyle(Color.black.opacity(0.55))
-                        .opacity(isFocused ? 0.75 : 0)
+                        .opacity(isFocused ? 0.8 : 0)
                 }
+                .frame(width: 24, height: 30)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text("\(label) \(window.id.title)"))
+        .accessibilityIdentifier("window.\(window.id.rawValue).\(label.lowercased())")
     }
 
-    private var resizeHandle: some View {
-        Image(systemName: "arrow.up.left.and.arrow.down.right")
-            .font(.system(size: 8.5, weight: .bold))
-            .foregroundStyle(Theme.textFaint.opacity(0.65))
-            .frame(width: 22, height: 22)
+    /// Invisible resize grips on the left, right and bottom edges and both
+    /// bottom corners (a visible grip in the bottom-right corner).
+    private func resizeHandles(size: CGSize) -> some View {
+        ZStack {
+            grip([.leading]).frame(width: 10, height: max(size.height - 60, 0)).position(x: 3, y: size.height / 2 + 14)
+            grip([.trailing]).frame(width: 10, height: max(size.height - 60, 0)).position(x: size.width - 3, y: size.height / 2 + 14)
+            grip([.bottom]).frame(width: max(size.width - 60, 0), height: 10).position(x: size.width / 2, y: size.height - 3)
+            grip([.bottom, .leading]).frame(width: 26, height: 26).position(x: 9, y: size.height - 9)
+            grip([.bottom, .trailing])
+                .overlay {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Theme.textFaint.opacity(0.55))
+                        .allowsHitTesting(false)
+                }
+                .frame(width: 26, height: 26).position(x: size.width - 9, y: size.height - 9)
+                .accessibilityIdentifier("window.\(window.id.rawValue).resize")
+        }
+    }
+
+    private func grip(_ edges: Edges) -> some View {
+        Color.clear
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 2)
-                    .updating($resizeDelta) { value, state, _ in state = value.translation }
-                    .onChanged { _ in
-                        if !isFocused { tab.focusWindow(window.id, userInitiated: true) }
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("desktopCanvas"))
+                    .updating($resize) { value, state, _ in state = (edges, value.translation) }
+                    .onChanged { _ in if !isFocused { tab.focusWindow(window.id, userInitiated: false) } }
+                    .onEnded { value in
+                        let w = max(area.width, 1), h = max(area.height, 1)
+                        var r = window.normalizedRect
+                        let dx = value.translation.width / w, dy = value.translation.height / h
+                        if edges.contains(.trailing) { r.size.width += dx }
+                        if edges.contains(.leading) {
+                            let nw = max(r.width - dx, metrics.minSize.width)
+                            r.origin.x = r.maxX - nw; r.size.width = nw
+                        }
+                        if edges.contains(.bottom) { r.size.height += dy }
+                        tab.updateWindowRect(window.id, to: r, userInitiated: true)
                     }
-                    .onEnded { value in commit(resize: value.translation) }
             )
-            .accessibilityIdentifier("window.\(window.id.rawValue).resize")
     }
 }
+
+/// Which edges a resize gesture moves.
+private struct WindowEdges: OptionSet, Hashable {
+    let rawValue: Int
+    static let leading = WindowEdges(rawValue: 1), trailing = WindowEdges(rawValue: 2), bottom = WindowEdges(rawValue: 4)
+}
+
 
 // MARK: - Translucent Application Dock
 
@@ -618,8 +697,10 @@ private struct DesktopDockView: View {
 
     private func recordDockCenter(kind: DesktopAppKind, frame: CGRect) {
         guard canvasSize.width > 10, canvasSize.height > 10 else { return }
-        let nx = min(max(frame.midX / canvasSize.width, 0.05), 0.95)
-        let ny = min(max(frame.midY / canvasSize.height, 0.80), 0.98)
+        // Same units as windows and the pointer: fractions of the window area.
+        let areaH = max(canvasSize.height - VirtualDesktopView.dockReserve, 200)
+        let nx = min(max(frame.midX / canvasSize.width, 0.02), 0.98)
+        let ny = frame.midY / areaH
         tab.dockIconCenters[kind] = CGPoint(x: nx, y: ny)
     }
 }
@@ -807,31 +888,5 @@ private struct WallpaperDune: Shape {
         p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
         p.closeSubpath()
         return p
-    }
-}
-
-/// "Agent working" / "Needs approval" / "Idle" for the tab's session.
-private struct AgentStatusBadge: View {
-    let agent: Agent
-
-    var body: some View {
-        let (label, color): (String, Color) = {
-            if agent.approval != nil { return ("Needs approval", Theme.yellow) }
-            if !agent.isLive { return ("Ended", Theme.textFaint) }
-            switch agent.status {
-            case "working": return ("Agent working", Theme.green)
-            case "approval": return ("Needs approval", Theme.yellow)
-            case "paused": return ("Paused", Theme.yellow)
-            default: return ("Idle", Theme.textDim)
-            }
-        }()
-        HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(label)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Theme.textDim)
-                .lineLimit(1)
-        }
-        .accessibilityIdentifier("desktop.agent.status")
     }
 }

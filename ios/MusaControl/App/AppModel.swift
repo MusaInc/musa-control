@@ -319,6 +319,7 @@ final class AppModel {
             phase = .ready
             await refreshAll()
             Task { await refreshProviderModels() }
+            Task { if let loc = try? await client.get("/api/fs/locate", as: FsLocation.self) { homePath = loc.home } }
             if workspace.projectId == nil || project(workspace.projectId) == nil, let first = projects.first(where: { ($0.activeAgents ?? 0) > 0 }) ?? projects.first { workspace.open(project: first.id) }
             if let p = pendingPreset { workspace.apply(p); pendingPreset = nil }
             if !fixtures, desktop.wasActive, !desktop.active { desktop.open(client: client, machine: activeMachine?.id) }
@@ -463,12 +464,31 @@ final class AppModel {
         if !fixtures, ev.follow?["view"]?.string == "vnc", desktop.followAgents, !followPaused, !desktop.active {
             desktop.open(client: client, machine: activeMachine?.id, presentation: .full)
         }
-        if ev.kind.hasPrefix("agent.approval") || ev.kind == "agent.started" || ev.kind == "agent.ended" || ev.kind == "agent.done" || ev.kind == "agent.updated" || ev.kind == "agent.queue_changed" || ev.kind == "agent.crashed" {
-            Task { await refreshAgents() }
+        if ev.kind.hasPrefix("agent.approval") || Self.statusKinds.contains(ev.kind) {
+            scheduleAgentRefresh()
         }
         if ev.notify == 1 {
             Notifier.shared.deliver(ev, foreground: UIApplication.shared.applicationState == .active)
             if UIApplication.shared.applicationState == .active { banner = ev }
+        }
+    }
+
+    /// Events after which an agent's status (working, idle, approval, title)
+    /// may have changed: the tab bar, chat and desktop re-read it at once.
+    private static let statusKinds: Set<String> = [
+        "agent.started", "agent.ended", "agent.done", "agent.updated", "agent.queue_changed", "agent.crashed",
+        "agent.prompt", "agent.instruction", "agent.error", "agent.stopped", "agent.paused", "agent.resumed",
+    ]
+    @ObservationIgnored private var agentRefreshPending = false
+
+    /// One /api/agents read for a burst of status events.
+    func scheduleAgentRefresh() {
+        guard !agentRefreshPending else { return }
+        agentRefreshPending = true
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            self?.agentRefreshPending = false
+            await self?.refreshAgents()
         }
     }
 
@@ -501,7 +521,15 @@ final class AppModel {
         followFocus = FollowFocus(view: view, event: ev)
     }
 
-    func project(_ id: String?) -> Project? { projects.first { $0.id == id } }
+    func project(_ id: String?) -> Project? {
+        guard let id else { return nil }
+        if let p = projects.first(where: { $0.id == id }) { return p }
+        if id == Project.computerId { return .computer }
+        if id == Project.homeId { return .home(at: homePath) }
+        return nil
+    }
+    /// The account's home directory on the active machine (where sessions start).
+    var homePath: String = "/home"
     func agent(_ id: String?) -> Agent? { agents.first { $0.id == id } }
 
     // MARK: Navigation (Agents, Terminal, Files, Settings + contextual sheets)
@@ -573,11 +601,34 @@ final class AppModel {
         if !Device.isPhone, let a = agent(id) {
             desktopTabs.openOrSelectTab(for: a)
         }
-        if let p = agent(id)?.project, project(p) != nil {
+        if let p = agent(id)?.project, let proj = project(p), !proj.isBuiltin {
             workspace.open(project: p)
             filesProject = p
             Task { _ = try? await client.send("POST", "/api/projects/\(p)/watch", ["minutes": 60], as: WatchState.self) }
         }
+    }
+
+    /// Starts a new, independent agent session in the account's home folder and
+    /// opens it as a desktop tab. No project: the agent goes where the work is.
+    func openNewAgentTab(agent kind: String, model: String?, effort: String?, prompt: String = "") async throws {
+        var payload: [String: Any] = ["agent": kind, "runtime": "structured", "allowDuplicate": true]
+        if let model { payload["model"] = model }
+        if let effort { payload["effort"] = effort }
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { payload["prompt"] = trimmed }
+        let res = try await client.send("POST", "/api/agents", payload, as: LaunchResult.self)
+        await refreshAgents()
+        guard let key = res.sessionKey else { return }
+        if let launched = agent(key) {
+            let tab = desktopTabs.openOrSelectTab(for: launched)
+            tab.focusWindow(.chat, userInitiated: false)
+        } else {
+            let tab = AgentDesktopTab(sessionId: key, projectId: nil, agentType: kind, model: model)
+            desktopTabs.tabs.append(tab)
+            desktopTabs.activeTabId = tab.id
+            desktopTabs.persist()
+        }
+        focusedAgent = key
     }
 
     /// Strict session lifecycle: genuinely terminates the tab's agent session

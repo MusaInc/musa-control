@@ -1,12 +1,10 @@
 import SwiftUI
 
-/// Converts an absolute path from an agent event into (project, relative path).
+/// Converts an absolute path from an agent event into (project, relative path):
+/// a configured project when one holds it, otherwise the whole computer.
 extension AppModel {
     func locate(_ absolute: String?) -> (project: Project, rel: String)? {
-        guard let absolute else { return nil }
-        let match = projects.filter { absolute == $0.path || absolute.hasPrefix($0.path + "/") }.max { $0.path.count < $1.path.count }
-        guard let p = match else { return nil }
-        return (p, absolute == p.path ? "" : String(absolute.dropFirst(p.path.count + 1)))
+        Project.locate(absolute, in: projects)
     }
 }
 

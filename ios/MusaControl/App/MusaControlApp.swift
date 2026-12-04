@@ -79,7 +79,7 @@ struct WorkspaceCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Desktop") {
-            Button("New Agent Desktop Tab…") { app.showNewDesktopTab = true }
+            Button("New Agent Tab…") { app.showNewDesktopTab = true }
                 .keyboardShortcut("t", modifiers: .command)
             Divider()
             ForEach(0..<9, id: \.self) { idx in
@@ -99,6 +99,23 @@ struct WorkspaceCommands: Commands {
             Button("Pause / Manual Control") {
                 app.desktopTabs.activeTab?.takeManualControl()
             }.keyboardShortcut("p", modifiers: [.control, .command])
+            Divider()
+            Button("Arrange Windows") {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { app.desktopTabs.activeTab?.arrangeWindows() }
+            }.keyboardShortcut("a", modifiers: [.control, .command])
+            Button("Snap Window Left") { snapFocused(.left) }.keyboardShortcut(.leftArrow, modifiers: [.control, .command])
+            Button("Snap Window Right") { snapFocused(.right) }.keyboardShortcut(.rightArrow, modifiers: [.control, .command])
+            Button("Maximize Window") { snapFocused(.maximize) }.keyboardShortcut(.upArrow, modifiers: [.control, .command])
+            Button("Next Window") { app.desktopTabs.activeTab?.cycleFocus() }.keyboardShortcut("`", modifiers: .command)
+            Button("Minimize Window") {
+                if let tab = app.desktopTabs.activeTab, let k = tab.focusedApp { withAnimation(.snappy(duration: 0.24)) { tab.minimizeApp(k, userInitiated: true) } }
+            }.keyboardShortcut("m", modifiers: .command)
+            Button("Close Window") {
+                if let tab = app.desktopTabs.activeTab, let k = tab.focusedApp { withAnimation(.snappy(duration: 0.2)) { tab.closeApp(k, userInitiated: true) } }
+            }.keyboardShortcut("w", modifiers: [.option, .command])
+            Button("Agent Chat") {
+                app.desktopTabs.activeTab?.focusWindow(.chat, userInitiated: false)
+            }.keyboardShortcut("j", modifiers: .command)
             Button("Toggle Fullscreen App") {
                 if let tab = app.desktopTabs.activeTab, let appKind = tab.fullscreenApp ?? tab.focusedApp {
                     tab.toggleFullscreen(appKind, userInitiated: true)
@@ -112,7 +129,7 @@ struct WorkspaceCommands: Commands {
             Button("Refresh") { Task { await app.refreshAll() } }.keyboardShortcut("r", modifiers: [.command, .shift])
         }
         CommandMenu("Agent") {
-            Button("New Agent Desktop…") { app.showNewDesktopTab = true }
+            Button("New Agent Tab…") { app.showNewDesktopTab = true }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
             Button("Interrupt Agent") { interruptFocusedAgent() }.keyboardShortcut(".", modifiers: .command)
             Divider()
@@ -125,6 +142,11 @@ struct WorkspaceCommands: Commands {
             Button(app.showFullScreenDesktop ? "Close Remote Desktop" : "Full-Screen Remote Desktop") { app.toggleDesktop() }
                 .keyboardShortcut("d", modifiers: [.control, .command])
         }
+    }
+
+    func snapFocused(_ zone: WindowLayout.SnapZone) {
+        guard let tab = app.desktopTabs.activeTab, let k = tab.focusedApp else { return }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.snap(k, to: zone) }
     }
 
     func interruptFocusedAgent() {

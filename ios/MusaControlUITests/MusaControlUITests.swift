@@ -72,7 +72,7 @@ final class MusaControlUITests: XCTestCase {
     func testDesktopWorkflow() {
         let app = launch()
         XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 10))
-        XCTAssertTrue(el(app, "desktop.agent.status").waitForExistence(timeout: 10), "agent status in the menu bar")
+        XCTAssertTrue(el(app, "desktop.agent.control").waitForExistence(timeout: 10), "agent control in the menu bar")
         sleep(4) // let the fixture replay drive the pointer and windows
         snap(app, "workflow-1-agent-control")
 
@@ -115,6 +115,82 @@ final class MusaControlUITests: XCTestCase {
         if el(app, "desktop.follow.agent").exists { el(app, "desktop.follow.agent").tap() }
         sleep(6)
         snap(app, "workflow-6-following-again")
+    }
+
+    /// + opens a session with no project: only agent and model, then a fresh tab
+    /// whose chat header stays on one line (it used to wrap letter by letter).
+    func testNewTabNeedsNoProject() {
+        for (orientation, tag) in [(UIDeviceOrientation.landscapeLeft, "landscape"), (.portrait, "portrait")] {
+            let app = launch(orientation: orientation, appearance: "light")
+            XCTAssertTrue(el(app, "tab.new").waitForExistence(timeout: 10))
+            el(app, "tab.new").tap()
+            XCTAssertTrue(el(app, "newtab.agent.claude").waitForExistence(timeout: 5), "agent choice")
+            XCTAssertTrue(el(app, "newtab.agent.codex").exists)
+            XCTAssertFalse(app.staticTexts["Project Directory"].exists, "no project step")
+            snap(app, "newtab-\(tag)-sheet")
+            el(app, "newtab.open").tap()
+            let newTab = app.descendants(matching: .any).matching(identifier: "tab.claude:new-1").firstMatch
+            XCTAssertTrue(newTab.waitForExistence(timeout: 10), "the new session opens as a tab")
+            sleep(2)
+            snap(app, "newtab-\(tag)-opened")
+            let title = el(app, "chat.header.title")
+            XCTAssertTrue(title.waitForExistence(timeout: 8), "compact chat header")
+            XCTAssertLessThan(title.frame.height, 48, "chat title stays on one line")
+            XCTAssertGreaterThan(title.frame.width, 60, "chat title is not squeezed")
+            app.terminate()
+        }
+    }
+
+    /// Windows open fully on-screen, Arrange tiles them, and dragging a title
+    /// bar to the left edge snaps the window to the left half.
+    func testWindowManagement() {
+        for (orientation, tag) in [(UIDeviceOrientation.landscapeLeft, "landscape"), (.portrait, "portrait")] {
+            let app = launch(orientation: orientation, appearance: "light", extra: ["-noLive"])
+            XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 10))
+            for d in ["dock.files", "dock.terminal", "dock.photos", "dock.github", "dock.browser"] {
+                if el(app, d).waitForExistence(timeout: 3) { el(app, d).tap(); usleep(700_000) }
+            }
+            sleep(1)
+            snap(app, "windows-\(tag)-1-opened")
+            let screen = app.windows.firstMatch.frame.insetBy(dx: -1, dy: -1)
+            for k in ["chat", "code", "files", "terminal", "photos", "github", "browser"] {
+                let close = el(app, "window.\(k).close")
+                if close.exists { XCTAssertTrue(screen.contains(close.frame), "\(k) title bar is on screen") }
+                let grip = el(app, "window.\(k).resize")
+                if grip.exists { XCTAssertTrue(screen.contains(grip.frame), "\(k) bottom corner is on screen") }
+            }
+
+            el(app, "desktop.appmenu").tap()
+            let arrange = app.buttons["Arrange Windows"].firstMatch
+            if arrange.waitForExistence(timeout: 3) { arrange.tap() }
+            sleep(1)
+            snap(app, "windows-\(tag)-2-arranged")
+            // Tiled: no two title bars share a spot.
+            let closes = ["chat", "code", "files", "terminal", "photos", "github", "browser"].map { el(app, "window.\($0).close") }.filter(\.exists).map(\.frame)
+            for (i, a) in closes.enumerated() { for b in closes[(i + 1)...] { XCTAssertFalse(a.intersects(b), "arranged windows don't stack") } }
+
+            let files = el(app, "window.files.close")
+            if files.exists {
+                let grab = files.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).withOffset(CGVector(dx: 120, dy: 0))
+                grab.press(forDuration: 0.25, thenDragTo: app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.003, dy: 0.5)))
+                sleep(1)
+                snap(app, "windows-\(tag)-3-snapped-left")
+                XCTAssertLessThan(el(app, "window.files.close").frame.minX, screen.width * 0.12, "snapped to the left edge")
+            }
+            app.terminate()
+        }
+    }
+
+    /// Files browses the whole machine: Home shortcut, path from /, agent folder.
+    func testFilesWholeMachine() {
+        let app = launch(appearance: "light")
+        XCTAssertTrue(el(app, "dock.files").waitForExistence(timeout: 10))
+        el(app, "dock.files").tap(); sleep(2)
+        XCTAssertTrue(app.buttons["Home folder"].firstMatch.waitForExistence(timeout: 5), "home shortcut in the path bar")
+        snap(app, "files-whole-machine")
+        el(app, "dock.github").tap(); sleep(2)
+        XCTAssertTrue(el(app, "github.repo").waitForExistence(timeout: 5), "repository follows the agent")
+        snap(app, "github-follows-agent")
     }
 
     /// Physical keyboard navigation: ⌘T opens new desktop tab sheet, ⌘K opens quick switcher.

@@ -174,24 +174,29 @@ export function createFiles(cfg, projects, events, db) {
 
   async function search(id, query, { mode = "content", limit = 200, regex = false, caseSensitive = false, wholeWord = false, includeIgnored = false, folder = "", extension = "", signal } = {}) {
     const { project } = projects.resolveInside(id, "");
+    // Search only the folder asked for (the whole computer is never scanned:
+    // built-in locations default to the home directory).
+    if (!folder && projects.isBuiltin?.(id)) folder = path.relative(project.path, projects.home.path);
+    folder = String(folder || "").replace(/^\/+|\/+$/g, "");
     if (folder) projects.resolveInside(id, folder);
+    const target = folder || ".";
     const accepts = p => !projects.isSecret(p) && (!folder || p.startsWith(folder.replace(/\/$/, "") + "/")) && (!extension || p.endsWith("." + extension.replace(/^\./, "")));
     const globs = includeIgnored ? ["--no-ignore"] : [];
     for (const d of cfg.ignoreDirs) globs.push("-g", `!${d}/`);
     if (mode === "name") {
-      let r = await run("rg", ["--files", "--hidden", "-g", "!.git/", ...globs], { cwd: project.path, timeout: 15_000, signal });
+      let r = await run("rg", ["--files", "--hidden", "-g", "!.git/", ...globs, "--", target], { cwd: project.path, timeout: 15_000, signal });
       if (r.error?.includes("ENOENT")) {
         r = await run("git", ["ls-files", "--cached", "--others", ...(includeIgnored ? [] : ["--exclude-standard"])], { cwd: project.path, timeout: 15000, signal });
       }
       if (r.error) throw Object.assign(new Error("Filename search unavailable"), { status: 422 });
       const q = String(query).toLowerCase();
-      const files = r.stdout.split("\n").filter((f) => f && f.toLowerCase().includes(q) && accepts(f)).slice(0, limit);
+      const files = r.stdout.split("\n").map((f) => f.replace(/^\.\//, "")).filter((f) => f && f.toLowerCase().includes(q) && accepts(f)).slice(0, limit);
       return { mode, results: files.map((f) => ({ path: f })) };
     }
-    const r = await run("rg", ["--json", ...(regex ? [] : ["--fixed-strings"]), caseSensitive ? "--case-sensitive" : "--ignore-case", ...(wholeWord ? ["--word-regexp"] : []), "--max-count", "20", "--max-filesize", "2M", "--hidden", "-g", "!.git/", ...globs, "--", String(query), "."],
+    const r = await run("rg", ["--json", ...(regex ? [] : ["--fixed-strings"]), caseSensitive ? "--case-sensitive" : "--ignore-case", ...(wholeWord ? ["--word-regexp"] : []), "--max-count", "20", "--max-filesize", "2M", "--hidden", "-g", "!.git/", ...globs, "--", String(query), target],
       { cwd: project.path, timeout: 20_000, signal });
     if (r.error?.includes("ENOENT")) {
-      const fallback = await run("git", ["grep", "--untracked", ...(includeIgnored ? ["--no-exclude-standard"] : ["--exclude-standard"]), "-n", "-z", "-I", ...(regex ? ["-E"] : ["-F"]), ...(caseSensitive ? [] : ["-i"]), ...(wholeWord ? ["-w"] : []), "-e", String(query), "--", "."], { cwd: project.path, timeout: 20000, signal });
+      const fallback = await run("git", ["grep", "--untracked", ...(includeIgnored ? ["--no-exclude-standard"] : ["--exclude-standard"]), "-n", "-z", "-I", ...(regex ? ["-E"] : ["-F"]), ...(caseSensitive ? [] : ["-i"]), ...(wholeWord ? ["-w"] : []), "-e", String(query), "--", target], { cwd: project.path, timeout: 20000, signal });
       if (fallback.code > 1 || signal?.aborted || /ENOENT|maxBuffer/.test(fallback.error ?? "")) throw Object.assign(new Error("Remote search unavailable: install ripgrep, or use a Git project"), { status: 422 });
       const results = [];
       for (const match of fallback.stdout.matchAll(/([^\0]+)\0(\d+)\0([^\n]*)\n/g)) {

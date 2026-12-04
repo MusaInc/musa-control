@@ -29,84 +29,133 @@ struct DesktopAppContentView: View {
     }
 }
 
-// MARK: - 1. Code App (Live Animated Editor + Search + Manual Edit with Concurrent Warning)
+// MARK: - Where the tab's agent is
+
+extension AgentDesktopTab {
+    /// The folder the agent works in now (else where it started, else home).
+    @MainActor func workdir(_ app: AppModel) -> String {
+        let a = app.agent(sessionId)
+        return a?.workdir ?? a?.cwd ?? app.homePath
+    }
+    /// The git repository the agent is in now, if any: its live repository,
+    /// else the configured project it started in.
+    @MainActor func repoProjectId(_ app: AppModel) -> String? {
+        let a = app.agent(sessionId)
+        if let r = a?.repo { return r.id }
+        if let p = a?.project ?? projectId, let proj = app.project(p), !proj.isBuiltin, proj.git { return p }
+        return nil
+    }
+}
+
+/// A compact segmented switch used in app toolbars.
+private struct AppModeSwitch: View {
+    let options: [(String, String)]
+    @Binding var selection: String
+    var dark = false
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options.indices, id: \.self) { i in
+                let value = options[i].0, title = options[i].1
+                Button { selection = value } label: {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: selection == value ? .semibold : .medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, 10).frame(height: 24)
+                        .foregroundStyle(selection == value ? (dark ? Color.white : Theme.text) : (dark ? Color.white.opacity(0.55) : Theme.textDim))
+                        .background(selection == value ? (dark ? Color.white.opacity(0.14) : Theme.bg) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(dark ? Color.white.opacity(0.06) : Theme.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+/// A slim toolbar under a window's title bar.
+private struct AppToolbar<Content: View>: View {
+    var dark = false
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        HStack(spacing: 8) { content() }
+            .padding(.horizontal, 8)
+            .frame(height: 34)
+            .background(dark ? Color(Theme.terminalBg) : Theme.surface)
+            .overlay(alignment: .bottom) { Rectangle().fill(dark ? Color.white.opacity(0.08) : Theme.line).frame(height: 1) }
+    }
+}
+
+// MARK: - 1. Code App (Live Agent Editor + Manual Editing of Any File)
 
 private struct DesktopCodeApp: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
 
     @State private var mode: String = "live" // "live" | "manual"
+    @State private var askingPath = false
+    @State private var pathText = ""
+    private var files: FilesState { FilesState.shared }
+    private let root = Project.computerId
 
     private var agent: Agent? { app.agent(tab.sessionId) }
-    private var projectId: String { tab.projectId ?? agent?.project ?? app.activeProjectId ?? "" }
 
+    /// The user's open file is the one the agent is writing right now.
     private var hasConcurrentEditRisk: Bool {
-        guard mode == "manual",
-              agent?.status == "working",
+        guard mode == "manual", agent?.status == "working",
               let agentFile = tab.agentActiveFilePath,
-              let manualOpen = FilesState.shared.openPath[projectId] else { return false }
-        return agentFile.hasSuffix(manualOpen) || manualOpen.hasSuffix((agentFile as NSString).lastPathComponent)
+              let manualOpen = files.openPath[root] else { return false }
+        return agentFile == Project.computer.absolute(manualOpen)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Picker("Mode", selection: $mode) {
-                    Text("Live Agent").tag("live")
-                    Text("Manual Edit").tag("manual")
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 210)
-                .onChange(of: mode) { _, next in
-                    if next == "manual" {
-                        tab.takeManualControl()
-                        syncCurrentFileToManualEditor()
+            AppToolbar {
+                AppModeSwitch(options: [("live", "Agent"), ("manual", "Edit")], selection: $mode)
+                    .onChange(of: mode) { _, next in
+                        if next == "manual" { syncCurrentFileToManualEditor() }
                     }
+                if mode == "manual", let open = files.openPath[root] {
+                    Text(PathText.tilde(Project.computer.absolute(open), home: app.homePath))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Theme.textFaint)
+                        .lineLimit(1).truncationMode(.head)
                 }
-
-                Spacer()
-
+                Spacer(minLength: 4)
                 if mode == "live" && tab.engine.activeSurface == .codeSearch {
-                    Button {
-                        tab.engine.activeSurface = .codeEditor
-                    } label: {
-                        Label("Back to Editor", systemImage: "doc.text")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Theme.accent)
+                    Button { tab.engine.activeSurface = .codeEditor } label: {
+                        Label("Editor", systemImage: "doc.text").font(.system(size: 11.5, weight: .medium))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).foregroundStyle(Theme.accent)
                 }
+                Button {
+                    pathText = files.openPath[root].map { Project.computer.absolute($0) } ?? (tab.workdir(app) + "/")
+                    askingPath = true
+                } label: {
+                    Image(systemName: "doc.badge.plus").font(.system(size: 12.5)).frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain).foregroundStyle(Theme.textDim)
+                .help("Open any file by path")
+                .accessibilityLabel("Open file by path")
             }
-            .padding(.horizontal, 10)
-            .frame(height: 36)
-            .background(Theme.surface)
-            .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
 
             if hasConcurrentEditRisk {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Theme.yellow)
-                    Text("Agent is actively modifying \((tab.agentActiveFilePath ?? "this file") as NSString).lastPathComponent — manual saves may conflict.")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Theme.text)
-                        .lineLimit(2)
-                    Spacer()
-                    Button("Watch Live") { mode = "live"; tab.returnToAgentControl() }
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                        .buttonStyle(.plain)
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.yellow)
+                    Text("The agent is editing \(((tab.agentActiveFilePath ?? "this file") as NSString).lastPathComponent) right now. Saving may conflict; you'll be shown both versions.")
+                        .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.text).lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("Watch") { mode = "live"; tab.returnToAgentControl() }
+                        .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.accent).buttonStyle(.plain)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(Theme.yellow.opacity(0.16))
-                .overlay(alignment: .bottom) { Rectangle().fill(Theme.yellow.opacity(0.4)).frame(height: 1) }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Theme.yellow.opacity(0.14))
             }
 
             if mode == "manual" {
-                if !projectId.isEmpty {
-                    FileViewerPanel(projectId: projectId)
+                if files.openPath[root] != nil {
+                    FileViewerPanel(projectId: root)
                 } else {
-                    EmptyNote(icon: "doc.text", text: "No project selected")
+                    EmptyNote(icon: "doc.text", text: "No file open", detail: "Open a file from Files, or tap ＋ to open any path.")
                 }
             } else if tab.engine.activeSurface == .codeSearch {
                 LiveCodeSearchView(engine: tab.engine, action: tab.engine.currentAction)
@@ -115,19 +164,37 @@ private struct DesktopCodeApp: View {
             }
         }
         .background(Theme.bg)
+        .alert("Open File", isPresented: $askingPath) {
+            TextField("/path/to/file", text: $pathText)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Open") { openPath(pathText) }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Any file your account can read on this machine.") }
+        .onChange(of: files.openPath[root]) { old, new in
+            // Opening a file elsewhere (Files) switches the editor to it.
+            if new != nil, new != old, tab.controlMode == .manual { mode = "manual" }
+        }
+    }
+
+    private func openPath(_ raw: String) {
+        var p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.hasPrefix("~") { p = app.homePath + p.dropFirst() }
+        if !p.hasPrefix("/") { p = tab.workdir(app) + "/" + p }
+        guard let rel = Project.computer.relative(p) else { return }
+        tab.takeManualControl()
+        files.open(project: root, path: rel)
+        mode = "manual"
     }
 
     private func syncCurrentFileToManualEditor() {
-        guard !projectId.isEmpty else { return }
-        app.filesProject = projectId
-        if let first = tab.engine.openFiles.first {
-            let rel = app.locate(first.path)?.rel ?? first.path
-            FilesState.shared.open(project: projectId, path: rel)
+        tab.takeManualControl()
+        if let path = tab.engine.openFiles.first?.path ?? tab.agentActiveFilePath, let rel = Project.computer.relative(path) {
+            files.open(project: root, path: rel)
         }
     }
 }
 
-// MARK: - 2. Terminal App (Live Agent Stream + Real Interactive SSH Shell)
+// MARK: - 2. Terminal App (Agent Command Stream + Interactive Shell)
 
 private struct DesktopTerminalApp: View {
     @Environment(AppModel.self) private var app
@@ -136,23 +203,22 @@ private struct DesktopTerminalApp: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Picker("Terminal", selection: $mode) {
-                    Text("Agent Output").tag("stream")
-                    Text("Interactive SSH").tag("ssh")
+            AppToolbar(dark: true) {
+                AppModeSwitch(options: [("stream", "Agent Commands"), ("ssh", "Shell")], selection: $mode, dark: true)
+                    .onChange(of: mode) { _, next in
+                        guard next == "ssh" else { return }
+                        // A shell opens where the agent is working.
+                        if TerminalStore.shared.sessions.isEmpty { TerminalStore.shared.newShell(directory: tab.workdir(app)) }
+                    }
+                Spacer(minLength: 4)
+                if mode == "ssh" {
+                    Button { TerminalStore.shared.newShell(directory: tab.workdir(app)) } label: {
+                        Label("New shell here", systemImage: "plus").font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Color.white.opacity(0.75))
+                    .help("New shell in \(PathText.tilde(tab.workdir(app), home: app.homePath))")
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 230)
-                .onChange(of: mode) { _, next in
-                    if next == "ssh" { tab.takeManualControl() }
-                }
-
-                Spacer()
             }
-            .padding(.horizontal, 10)
-            .frame(height: 36)
-            .background(Color(Theme.terminalBg))
-            .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1) }
 
             if mode == "ssh" {
                 TerminalSectionView()
@@ -164,70 +230,135 @@ private struct DesktopTerminalApp: View {
     }
 }
 
-// MARK: - 3. Files App (Finder-Inspired Browser Auto-Following Agent Files)
+// MARK: - 3. Files App (Finder-style browser for the whole machine)
 
 private struct DesktopFilesApp: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
+    @State private var files = FilesState.shared
+    @State private var confirmClose = false
+    private let root = Project.computerId
 
-    private var projectId: String {
-        tab.projectId ?? app.agent(tab.sessionId)?.project ?? app.activeProjectId ?? ""
-    }
+    private var agent: Agent? { app.agent(tab.sessionId) }
 
     var body: some View {
-        Group {
-            if !projectId.isEmpty {
-                FilesSectionView()
-                    .onAppear {
-                        app.filesProject = projectId
-                    }
-                    .onChange(of: tab.engine.currentAction?.id) { _, _ in
-                        guard tab.controlMode == .agent, let act = tab.engine.currentAction else { return }
-                        if case .openFile(_, let p, let line, _) = act.payload {
-                            let rel = app.locate(p)?.rel ?? p
-                            FilesState.shared.open(project: projectId, path: rel, line: line)
-                        } else if case .editFile(_, let p, _, _, _, _, _) = act.payload {
-                            let rel = app.locate(p)?.rel ?? p
-                            FilesState.shared.open(project: projectId, path: rel)
-                        }
-                    }
-            } else {
-                EmptyNote(icon: "folder", text: "No project directory", detail: "Select a project when creating a tab to browse its files.")
+        GeometryReader { geo in
+            HStack(spacing: 0) {
+                if geo.size.width >= 640 {
+                    sidebar.frame(width: 176)
+                    Rectangle().fill(Theme.line).frame(width: 1)
+                }
+                AdaptiveSplit(masterWidth: min(320, geo.size.width * 0.42), showingDetail: files.openPath[root] != nil, backTitle: "Files",
+                              onBack: {
+                    if files.unsaved.contains(root) { confirmClose = true } else { withAnimation(.snappy(duration: 0.22)) { files.close(project: root) } }
+                }) {
+                    FileBrowser(projectId: root)
+                } detail: {
+                    FileViewerPanel(projectId: root)
+                }
+                .environment(\.compactLayout, geo.size.width < 640)
             }
         }
         .background(Theme.bg)
+        .onAppear {
+            if files.browsePath[root] == nil { reveal(dir: tab.workdir(app)) }
+        }
+        .onChange(of: tab.engine.currentAction?.id) { _, _ in
+            guard tab.controlMode == .agent, let act = tab.engine.currentAction else { return }
+            switch act.payload {
+            case .openFile(_, let p, let line, _):
+                if let rel = Project.computer.relative(p) { files.open(project: root, path: rel, line: line) }
+            case .editFile(_, let p, _, _, _, _, _):
+                if let rel = Project.computer.relative(p) { files.open(project: root, path: rel) }
+            case .runCommand(_, let cmd, _, _, _, _, _, _, _):
+                // `cd`/`ls`/`find`: show the folder the agent is looking at.
+                guard act.surface == .fileBrowser, let target = LiveActivityInterpreter.navigationTarget(cmd) else { break }
+                var dir = target
+                if dir == "~" || dir.hasPrefix("~/") { dir = app.homePath + dir.dropFirst() }
+                else if !dir.hasPrefix("/") { dir = (tab.workdir(app) as NSString).appendingPathComponent(dir) }
+                reveal(dir: (dir as NSString).standardizingPath)
+            default: break
+            }
+        }
+        .onChange(of: agent?.workdir) { _, dir in
+            // Follow the agent's navigation between folders and repositories.
+            if tab.controlMode == .agent, let dir { reveal(dir: dir) }
+        }
+        .confirmationDialog("Discard unsaved changes?", isPresented: $confirmClose, titleVisibility: .visible) {
+            Button("Discard changes", role: .destructive) { files.close(project: root) }
+        }
+    }
+
+    private func reveal(dir: String) {
+        if let rel = Project.computer.relative(dir) { files.browsePath[root] = rel }
+    }
+
+    private var sidebar: some View {
+        let configured = app.projects.filter { !$0.isBuiltin }.prefix(30)
+        return List {
+            Section("Agent") {
+                sidebarRow("Working folder", "scope", tab.workdir(app))
+                if let r = agent?.repo { sidebarRow(r.name, "arrow.triangle.branch", r.path) }
+            }
+            Section("Locations") {
+                sidebarRow("Home", "house", app.homePath)
+                sidebarRow("Computer", "desktopcomputer", "/")
+            }
+            if !configured.isEmpty {
+                Section("Projects") {
+                    ForEach(Array(configured)) { p in sidebarRow(p.name, p.icon, p.path) }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+        .background(Theme.surface)
+        .environment(\.defaultMinListRowHeight, 30)
+    }
+
+    private func sidebarRow(_ title: String, _ icon: String, _ path: String) -> some View {
+        let rel = Project.computer.relative(path) ?? ""
+        let on = files.browsePath[root] == rel
+        return Button {
+            tab.takeManualControl()
+            files.browsePath[root] = rel
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.system(size: 12.5, weight: on ? .semibold : .regular))
+                .foregroundStyle(on ? Theme.accent : Theme.text)
+                .lineLimit(1)
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(on ? Theme.accent.opacity(0.10) : Color.clear)
     }
 }
 
-// MARK: - 4. Photos App (Live Agent Visuals + Full Screenshot Gallery)
+// MARK: - 4. Photos App (Live Agent Visuals + Screenshot Gallery)
 
 private struct DesktopPhotosApp: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
     @State private var mode: String = "live" // "live" | "gallery"
 
-    private var projectId: String {
-        tab.projectId ?? app.agent(tab.sessionId)?.project ?? app.activeProjectId ?? ""
+    /// Captures of the repository the agent is in (all captures when none).
+    private var galleryProject: String? {
+        let a = app.agent(tab.sessionId)
+        if let p = a?.project, let proj = app.project(p), !proj.isBuiltin { return p }
+        return nil
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Picker("Photos", selection: $mode) {
-                    Text("Live Session").tag("live")
-                    Text("All Captures").tag("gallery")
+            AppToolbar {
+                AppModeSwitch(options: [("live", "This Session"), ("gallery", "All Captures")], selection: $mode)
+                Spacer(minLength: 4)
+                if mode == "live", !tab.engine.sessionImages.isEmpty {
+                    Text("\(tab.engine.sessionImages.count) image\(tab.engine.sessionImages.count == 1 ? "" : "s")")
+                        .font(.system(size: 11)).foregroundStyle(Theme.textFaint)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 220)
-                Spacer()
             }
-            .padding(.horizontal, 10)
-            .frame(height: 36)
-            .background(Theme.surface)
-            .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
-
             if mode == "gallery" {
-                ScreenshotGallery(project: projectId.isEmpty ? nil : projectId)
+                ScreenshotGallery(project: galleryProject)
             } else {
                 LiveVisualStageView(engine: tab.engine, action: tab.engine.currentAction)
             }
@@ -236,59 +367,88 @@ private struct DesktopPhotosApp: View {
     }
 }
 
-// MARK: - 5. GitHub App (Git Status, Commits, Branches, Builds, Actions & PRs)
+// MARK: - 5. GitHub App (whichever repository the agent is in)
 
 private struct DesktopGitHubApp: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
     @State private var subTab = "changes"
+    /// A repository the user picked; nil = follow the agent's repository.
+    @State private var chosen: String? = nil
 
-    private var projectId: String {
-        tab.projectId ?? app.agent(tab.sessionId)?.project ?? app.activeProjectId ?? ""
+    private var agent: Agent? { app.agent(tab.sessionId) }
+    private var projectId: String? { chosen ?? tab.repoProjectId(app) }
+    private var github: String? {
+        guard let id = projectId else { return nil }
+        if agent?.repo?.id == id { return agent?.repo?.github }
+        return app.project(id)?.github
     }
-    private var project: Project? { app.project(projectId) }
+    private var repoName: String {
+        guard let id = projectId else { return "No repository" }
+        if agent?.repo?.id == id { return agent?.repo?.name ?? id }
+        return app.project(id)?.name ?? id
+    }
 
     private var tabs: [(value: String, title: String)] {
-        var t: [(value: String, title: String)] = [
-            ("changes", "Changes"),
-            ("history", "Commits"),
-            ("branches", "Branches"),
-            ("builds", "Builds"),
-        ]
-        if project?.github != nil {
-            t += [("ci", "Actions"), ("prs", "PRs")]
-        }
+        var t: [(value: String, title: String)] = [("changes", "Changes"), ("history", "Commits"), ("branches", "Branches"), ("builds", "Builds")]
+        if github != nil { t += [("ci", "Actions"), ("prs", "Pull Requests")] }
         return t
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if !projectId.isEmpty {
+            AppToolbar {
+                Menu {
+                    Button { chosen = nil } label: {
+                        Label("Follow the agent" + (agent?.repo.map { " (\($0.name))" } ?? ""), systemImage: chosen == nil ? "checkmark" : "scope")
+                    }
+                    Divider()
+                    ForEach(app.projects.filter { $0.git && !$0.isBuiltin }) { p in
+                        Button { chosen = p.id } label: {
+                            if chosen == p.id { Label(p.name, systemImage: "checkmark") } else { Text(p.name) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.triangle.branch").font(.system(size: 11, weight: .semibold))
+                        Text(repoName).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Theme.textFaint)
+                    }
+                    .foregroundStyle(Theme.text)
+                }
+                .accessibilityIdentifier("github.repo")
+                if chosen == nil && agent?.repo != nil {
+                    Text("following agent").font(.system(size: 10.5)).foregroundStyle(Theme.textFaint)
+                }
+                Spacer(minLength: 0)
+            }
+            if let projectId {
                 ChipPicker(options: tabs, selection: $subTab)
                     .background(Theme.surface)
                     .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
-
                 Group {
                     switch subTab {
                     case "history": GitHistory(projectId: projectId)
                     case "branches": GitBranches(projectId: projectId)
                     case "builds": BuildsPanel(projectId: projectId)
                     case "ci":
-                        if let repo = project?.github { CIRuns(repo: repo) }
-                        else { EmptyNote(icon: "bolt.circle", text: "No GitHub repository linked") }
+                        if let repo = github { CIRuns(repo: repo) } else { EmptyNote(icon: "bolt.circle", text: "No GitHub remote") }
                     case "prs":
-                        if let repo = project?.github { PullRequests(repo: repo) }
-                        else { EmptyNote(icon: "arrow.triangle.pull", text: "No GitHub repository linked") }
+                        if let repo = github { PullRequests(repo: repo) } else { EmptyNote(icon: "arrow.triangle.pull", text: "No GitHub remote") }
                     default: GitPanel(projectId: projectId)
                     }
                 }
                 .id("\(projectId)/\(subTab)")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                EmptyNote(icon: "arrow.triangle.branch", text: "No Git repository", detail: "Open a project tab to inspect repository status, diffs and GitHub Actions.")
+                EmptyNote(icon: "arrow.triangle.branch", text: "Not in a Git repository",
+                          detail: "The agent is in \(PathText.tilde(tab.workdir(app), home: app.homePath)). Git appears here as soon as it works inside a repository, or pick one above.")
             }
         }
         .background(Theme.bg)
+        .onChange(of: tab.repoProjectId(app)) { _, _ in
+            if !tabs.contains(where: { $0.value == subTab }) { subTab = "changes" }
+        }
     }
 }
 
@@ -304,8 +464,10 @@ private struct DesktopBrowserApp: View {
 
     private var browser: DesktopBrowserState { tab.browser }
     private var agentName: String { app.agent(tab.sessionId)?.agentName ?? "The agent" }
+    /// Dev-server previews belong to the configured project the agent is in.
     private var projectId: String {
-        tab.projectId ?? app.agent(tab.sessionId)?.project ?? app.activeProjectId ?? ""
+        if let p = app.agent(tab.sessionId)?.project, let proj = app.project(p), !proj.isBuiltin { return p }
+        return ""
     }
 
     var body: some View {
@@ -566,9 +728,10 @@ private struct DesktopChatApp: View {
     let tab: AgentDesktopTab
 
     var body: some View {
-        Group {
+        GeometryReader { geo in
             if let agent = app.agent(tab.sessionId) {
-                AgentDetail(agent: agent, onBack: nil).id(agent.id)
+                AgentDetail(agent: agent, onBack: nil, embedded: true).id(agent.id)
+                    .environment(\.compactLayout, geo.size.width < 600)
             } else {
                 EmptyNote(
                     icon: "bubble.left.and.bubble.right",

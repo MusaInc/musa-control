@@ -198,6 +198,8 @@ struct FeedEntryView: View {
                 ApprovalNote(event: e)
             case "agent.approval_answered":
                 AnsweredNote(event: e)
+            case "file.conflict":
+                ConflictNote(event: e)
             case "agent.done", "agent.stopped", "agent.ended":
                 TurnDivider(event: e)
             case "agent.error", "agent.crashed":
@@ -1241,6 +1243,37 @@ struct AnsweredNote: View {
     }
 }
 
+/// Another agent session wrote the same file within minutes of this one.
+struct ConflictNote: View {
+    let event: TimelineEvent
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(Theme.yellow).frame(width: 18)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Possible conflicting edit").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text)
+                Text(event.title).font(.system(size: 12.5)).foregroundStyle(Theme.textDim)
+                if let path = event.detail?["path"]?.string {
+                    Text(PathText.tilde(path, home: app.homePath)).font(Theme.monoSmall).foregroundStyle(Theme.textFaint)
+                        .lineLimit(1).truncationMode(.head).textSelection(.enabled)
+                }
+                if let other = event.detail?["otherSession"]?.string, app.agent(other) != nil {
+                    Button("Open the other session") {
+                        if let a = app.agent(other) { app.desktopTabs.openOrSelectTab(for: a); app.focusedAgent = other }
+                    }
+                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accent).buttonStyle(.plain)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(Fmt.time(event.ts)).font(.system(size: 11.5)).foregroundStyle(Theme.textFaint)
+        }
+        .padding(10)
+        .background(Theme.yellow.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.vertical, 4)
+        .accessibilityIdentifier("chat.conflict")
+    }
+}
+
 struct TurnDivider: View {
     let event: TimelineEvent
     var body: some View {
@@ -1599,7 +1632,7 @@ struct FullScreenInspector: View {
             defer { sending = false }
             do {
                 let name = (annotating ? "annotated-" : "review-") + title.replacingOccurrences(of: " ", with: "_")
-                let up = try await app.client.upload("/api/attachments", query: ["project": target.project ?? "musa-control", "name": name.hasSuffix(".png") ? name : name + ".png"], data: png, as: [String: String].self)
+                let up = try await app.client.upload("/api/attachments", query: ["project": target.project ?? Project.homeId, "name": name.hasSuffix(".png") ? name : name + ".png"], data: png, as: [String: String].self)
                 if let p = up["path"] {
                     let text = note.isEmpty ? "Please review this image." : note
                     _ = try await app.client.send("POST", "/api/agents/\(target.id.pathSegment)/send", ["text": text, "attachments": [["name": name, "path": p]]], as: OK.self)

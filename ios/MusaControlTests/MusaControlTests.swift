@@ -523,3 +523,96 @@ extension JSONValue: ExpressibleByDictionaryLiteral {
     }
 }
 
+
+final class DesktopWindowAndPathTests: XCTestCase {
+    private let m = WindowLayout.Metrics(canvas: CGSize(width: 1366, height: 900))
+    private func inside(_ r: CGRect, _ m: WindowLayout.Metrics) -> Bool {
+        let b = m.bounds.insetBy(dx: -1e-9, dy: -1e-9)
+        return b.contains(r)
+    }
+
+    func testClampKeepsWindowsOnScreenAndUsable() {
+        let c = WindowLayout.clamp(CGRect(x: 0.9, y: -0.2, width: 0.05, height: 2), m)
+        XCTAssertTrue(inside(c, m))
+        XCTAssertGreaterThanOrEqual(c.width * 1366, 339.9, "minimum width")
+        let tiny = WindowLayout.Metrics(canvas: CGSize(width: 300, height: 200))
+        XCTAssertTrue(inside(WindowLayout.clamp(CGRect(x: 0, y: 0, width: 0.1, height: 0.1), tiny), tiny), "min size never exceeds a small desktop")
+    }
+
+    func testSnapZonesAndHalves() {
+        XCTAssertEqual(WindowLayout.snapZone(pointer: CGPoint(x: 0.004, y: 0.5), m), .left)
+        XCTAssertEqual(WindowLayout.snapZone(pointer: CGPoint(x: 0.996, y: 0.5), m), .right)
+        XCTAssertEqual(WindowLayout.snapZone(pointer: CGPoint(x: 0.5, y: 0.004), m), .maximize)
+        XCTAssertEqual(WindowLayout.snapZone(pointer: CGPoint(x: 0.004, y: 0.02), m), .topLeft)
+        XCTAssertNil(WindowLayout.snapZone(pointer: CGPoint(x: 0.5, y: 0.5), m))
+        let l = WindowLayout.rect(for: .left, m), r = WindowLayout.rect(for: .right, m)
+        XCTAssertFalse(l.intersects(r.insetBy(dx: 1e-6, dy: 1e-6)))
+        XCTAssertEqual(r.maxX, m.bounds.maxX, accuracy: 1e-9)
+    }
+
+    func testPlacementAvoidsOccupiedSpotsAndTilingNeverOverlaps() {
+        let chat = CGRect(x: 0.01, y: 0.01, width: 0.3, height: 0.98)
+        let code = CGRect(x: 0.32, y: 0.01, width: 0.67, height: 0.6)
+        let p = WindowLayout.place(preferred: CGRect(x: 0.33, y: 0.05, width: 0.62, height: 0.78), others: [chat, code], m)
+        XCTAssertLessThan(WindowLayout.coverage(of: p, by: [chat, code]), 0.5)
+        XCTAssertTrue(inside(p, m))
+        for canvas in [CGSize(width: 1366, height: 900), CGSize(width: 820, height: 1050)] {
+            let mm = WindowLayout.Metrics(canvas: canvas)
+            for n in 1...8 {
+                let t = WindowLayout.tile(count: n, leadColumn: true, mm)
+                XCTAssertEqual(t.count, n)
+                for (i, a) in t.enumerated() {
+                    XCTAssertTrue(inside(a, mm))
+                    for b in t[(i + 1)...] { XCTAssertFalse(a.insetBy(dx: 1e-6, dy: 1e-6).intersects(b), "tiles overlap (n=\(n))") }
+                }
+            }
+        }
+    }
+
+    func testAnyAbsolutePathHasALocation() {
+        let reso = Project(id: "reso", name: "Reso", path: "/home/dev/projects/Reso", kind: "web", git: true, github: nil)
+        XCTAssertEqual(Project.locate("/home/dev/projects/Reso/src/a.ts", in: [reso])?.project.id, "reso")
+        let elsewhere = Project.locate("/srv/other/repo/x.py", in: [reso])
+        XCTAssertEqual(elsewhere?.project.id, Project.computerId)
+        XCTAssertEqual(elsewhere?.rel, "srv/other/repo/x.py")
+        XCTAssertNil(Project.locate("relative/x", in: [reso]))
+        XCTAssertNil(reso.relative("/home/dev/projects/Resolve/x"), "a sibling with the same prefix is not inside")
+        XCTAssertEqual(Project.computer.absolute("etc/hosts"), "/etc/hosts")
+        XCTAssertEqual(PathText.tilde("/home/dev/x", home: "/home/dev"), "~/x")
+    }
+
+    func testFilesystemBrowsingCommandsShowInFiles() {
+        XCTAssertEqual(LiveActivityInterpreter.navigationTarget("cd src && ls"), "src")
+        XCTAssertEqual(LiveActivityInterpreter.navigationTarget("ls -la docs | head"), "docs")
+        XCTAssertNil(LiveActivityInterpreter.navigationTarget("npm test"))
+        let ev = TimelineEvent(id: 1, ts: 1, kind: "agent.command", project: nil, session: "claude:1", title: "$ ls", detail: .object(["command": .string("ls -la /srv")]), notify: 0)
+        XCTAssertEqual(LiveActivityInterpreter.interpret(ev)?.surface, .fileBrowser)
+    }
+
+    @MainActor
+    func testTabWindowsPlaceArrangeAndSnap() {
+        let tab = AgentDesktopTab(sessionId: "claude:x", projectId: nil, agentType: "claude")
+        tab.windowArea = CGSize(width: 1366, height: 820)
+        for k in [DesktopAppKind.files, .terminal, .photos, .github] { tab.openApp(k, userInitiated: false) }
+        XCTAssertEqual(tab.controlMode, .agent, "agent-opened windows keep agent control")
+        for w in tab.windows.values { XCTAssertTrue(inside(w.normalizedRect, tab.metrics), "\(w.id) opened on-screen") }
+        tab.arrangeWindows()
+        let rects = tab.openWindowsSorted.map(\.normalizedRect)
+        for (i, a) in rects.enumerated() { for b in rects[(i + 1)...] { XCTAssertFalse(a.insetBy(dx: 1e-6, dy: 1e-6).intersects(b)) } }
+        XCTAssertEqual(tab.windows[.chat]?.normalizedRect.minX ?? 1, tab.metrics.bounds.minX, accuracy: 1e-9, "chat keeps the left column")
+        tab.snap(.files, to: .right)
+        XCTAssertEqual(tab.windows[.files]?.normalizedRect, WindowLayout.rect(for: .right, tab.metrics))
+        XCTAssertEqual(tab.focusedApp, .files)
+        // Rotating to a narrow portrait desktop keeps every window fully visible.
+        tab.windowArea = CGSize(width: 744, height: 1000)
+        for w in tab.windows.values { XCTAssertTrue(inside(w.normalizedRect, tab.metrics), "\(w.id) still on-screen after rotation") }
+    }
+
+    func testAgentWorkdirAndRepoDecode() throws {
+        let json = #"[{"id":"claude:1","agent":"claude","agentName":"Claude Code","title":"New session","status":"idle","statusText":"","lastActivity":1,"controllable":true,"cwd":"/home/dev","workdir":"/srv/x","repo":{"id":"repo-x","name":"x","path":"/srv/x","github":"org/x"}}]"#
+        let a = try JSONDecoder().decode([Agent].self, from: Data(json.utf8))[0]
+        XCTAssertNil(a.project)
+        XCTAssertEqual(a.workdir, "/srv/x")
+        XCTAssertEqual(a.repo?.github, "org/x")
+    }
+}

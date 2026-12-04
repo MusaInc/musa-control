@@ -17,8 +17,9 @@ export function createTerminal(cfg, projects, events) {
     if (!NAME.test(String(session || ""))) { ws.close(1008, "Bad session name"); return; }
     let cwd = cfg.home;
     if (project) { try { cwd = projects.get(project).path; } catch {} }
-    // A starting folder the app asks for: only inside the user's home.
-    if (dir) { const d = path.resolve(String(dir)); if ((d === cfg.home || d.startsWith(cfg.home + path.sep)) && fs.existsSync(d) && fs.statSync(d).isDirectory()) cwd = d; }
+    // A starting folder the app asks for: any directory the account can
+    // open (the shell could cd there anyway); otherwise home.
+    if (dir) { const d = path.resolve(String(dir)); try { fs.accessSync(d, fs.constants.R_OK | fs.constants.X_OK); if (fs.statSync(d).isDirectory()) cwd = d; } catch {} }
     const py = cfg.python3 || "python3";
     const args = [HELPER, String(clamp(cols, 10, 1000)), String(clamp(rows, 4, 500)), "tmux", "new-session", "-A", "-s", String(session), "-c", cwd];
     const child = spawn(py, args, { cwd, stdio: ["pipe", "pipe", "pipe", "pipe"], env: { ...process.env, TERM: "xterm-256color" } });

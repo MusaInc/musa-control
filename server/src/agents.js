@@ -34,6 +34,19 @@ export const agentName = (a) => ({ claude: "Claude Code", codex: "Codex", gemini
 const DAY = 86400_000;
 const SIZE = { w: 180, h: 50 }; // managed agent windows when no client is attached
 
+// A short tab name from what the user asked: the first sentence or line,
+// without greetings or filler, cut at a word boundary.
+export function autoTitle(text) {
+  let t = String(text || "").replace(/```[\s\S]*?```/g, " ").replace(/\s+/g, " ").trim();
+  if (!t) return null;
+  t = t.split(/(?<=[.!?])\s|\n/)[0] || t;
+  t = t.replace(/^(hey|hi|hello|ok(ay)?|so|please|can you|could you|would you|i want you to|i need you to|let'?s)\b[,\s]*/i, "");
+  t = t.replace(/^(please|can you|could you)\b[,\s]*/i, "").replace(/[.!?:;,\s]+$/, "");
+  if (!t) return null;
+  if (t.length > 48) { const cut = t.slice(0, 48).replace(/\s+\S*$/, ""); t = (cut.length >= 20 ? cut : t.slice(0, 47)) + "…"; }
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
 export function createAgents(cfg, db, projects, events, { watcher, screenshots, providerEnv, previewDir } = {}) {
   const paused = new Set(); // session keys frozen with SIGSTOP
   const sessions = new Map(); // key → session
@@ -204,6 +217,50 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     if (wasWorking && s.turn === "idle") flushQueue(s.key).catch(() => {});
   }
 
+  // Where the agent is really working: the directory of the last file it
+  // touched or the directory its last command ran in (a leading `cd` counts),
+  // and the git repository around it. Sessions start in home and roam.
+  function track(s, ev) {
+    const d = ev.detail || {};
+    let dir = null;
+    if (typeof d.path === "string" && d.path.startsWith("/")) dir = path.dirname(d.path);
+    else if (typeof d.command === "string" && /^agent\.(command|git|test)/.test(ev.kind)) {
+      const base = d.cwd || s.workdir || s.cwd;
+      const m = d.command.match(/^\s*cd\s+("([^"]+)"|'([^']+)'|([^\s;&|]+))/);
+      const target = m ? (m[2] || m[3] || m[4]) : null;
+      if (target) dir = path.resolve(base || cfg.home, target.replace(/^~(?=$|\/)/, cfg.home));
+      else if (d.cwd) dir = d.cwd;
+    } else if (typeof d.cwd === "string" && d.cwd.startsWith("/")) dir = d.cwd;
+    if (!dir || dir === s.workdir) return;
+    try { if (!fs.statSync(dir).isDirectory()) return; } catch { return; }
+    s.workdir = dir;
+    const repo = projects.repoFor(dir);
+    s.repo = repo ? { id: repo.id, name: repo.name, path: repo.path, github: repo.github || null } : null;
+  }
+
+  // Two different sessions writing the same file within ten minutes is a
+  // likely conflict: both sessions get an event naming the other one.
+  const recentEdits = new Map();
+  function noteEdit(s, file) {
+    if (typeof file !== "string" || !file) return;
+    const now = Date.now();
+    const prev = recentEdits.get(file);
+    recentEdits.set(file, { session: s.key, ts: now });
+    if (recentEdits.size > 2000) for (const [k, v] of recentEdits) if (now - v.ts > 600_000) recentEdits.delete(k);
+    if (!prev || prev.session === s.key || now - prev.ts > 600_000) return;
+    const other = sessions.get(prev.session);
+    if (!other) return;
+    const name = path.basename(file);
+    for (const [mine, theirs] of [[s, other], [other, s]]) {
+      events.emit({
+        kind: "file.conflict", project: mine.project, session: mine.key,
+        title: `${name} was also edited by another session: ${theirs.title || agentName(theirs.agent)}`,
+        detail: { path: file, otherSession: theirs.key, otherTitle: theirs.title || null, otherAgent: theirs.agent },
+        dedupe: `conflict:${mine.key}:${file}:${Math.floor(now / 60_000)}`,
+      });
+    }
+  }
+
   function record(s, ev, { quiet }) {
     if (ev.kind === "agent.image") {
       const { candidate, ...detail } = ev.detail;
@@ -224,8 +281,10 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       s.projectInferred = true;
     }
     const project = p?.id || s.project;
+    track(s, ev);
     if (ev.kind === "agent.edit") {
       s.counts.edits++;
+      if (!quiet) noteEdit(s, ev.detail?.path);
       if (p && watcher) { watcher.attribute(p.id, path.relative(p.path, ev.detail.path), s.key); if (!quiet) watcher.activate(p.id).catch(() => {}); }
     }
     if (ev.kind.startsWith("agent.command") || ev.kind === "agent.test") s.counts.commands++;
@@ -441,6 +500,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       pid: s.pid || null, mode: s.mode || null, runtime,
       tmux: s.tmux ? { session: s.tmux.session, target: s.tmux.target } : null, managed: s.managed || null, controllable: Boolean(s.tmux || hasStructured),
       activityOnly: Boolean(s.antigravity && !s.tmux && !hasStructured),
+      workdir: s.workdir || s.cwd || null, repo: s.repo || null,
       approval: prompts.get(s.key) || null, counts: s.counts, lastEvent: s.lastEvent || null,
       queued,
     };
@@ -515,7 +575,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   }
 
   // ---------- control ----------
-  async function launch({ agent, project, prompt = "", mode = "default", resume = null, allowDuplicate = false, model = null, effort = null, runtime = "tmux", attachments = [] }) {
+  async function launch({ agent, project = null, cwd = null, prompt = "", mode = "default", resume = null, allowDuplicate = false, model = null, effort = null, runtime = "tmux", attachments = [] }) {
     if (!AGENTS.includes(agent)) throw Object.assign(new Error("agent must be claude, codex or gemini"), { status: 400 });
     if (cfg.hosted) {
       if (agent !== "codex") throw Object.assign(new Error("This workspace uses your own ChatGPT subscription."), { status: 403 });
@@ -523,22 +583,28 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       if (login.code !== 0 || !/Logged in using ChatGPT/i.test(login.stdout + login.stderr))
         throw Object.assign(new Error("Sign in to your own ChatGPT account in Machines & AI before starting. No other account or API key will be used."), { status: 409 });
     }
-    const p = projects.get(project);
+    // No project needed: a session starts in home (or the given directory)
+    // and goes wherever the account can. A project only sets the start dir.
+    const p = project ? projects.get(project) : projects.home;
+    const startDir = cwd ? projects.resolveInside("root", String(cwd)).full : p.path;
+    if (cwd && !fs.statSync(startDir).isDirectory()) throw Object.assign(new Error("cwd must be a directory"), { status: 400 });
+    const startProject = cwd ? (projects.forPath(startDir) || null) : (p.virtual ? null : p);
+    const placeName = startProject?.name || (startDir === projects.home.path ? "home" : path.basename(startDir) || "/");
     const live = list({ includeEnded: false }).filter((v) => v.managed && v.status !== "exited");
     if (live.length >= cfg.maxManagedAgents) throw Object.assign(new Error(`Already running ${live.length} agents from Musa Control (limit ${cfg.maxManagedAgents}). Stop one first.`), { status: 429 });
-    const dup = list({ includeEnded: false }).find((v) => v.project === p.id && v.agent === agent && ["working", "approval", "idle"].includes(v.status) && v.pid);
-    if (dup && !allowDuplicate && !resume) throw Object.assign(new Error(`${agentName(agent)} is already running in ${p.name}. Open it, or confirm a second session.`), { status: 409, body: { duplicate: dup.id } });
+    const dup = startProject && list({ includeEnded: false }).find((v) => v.project === startProject.id && v.agent === agent && ["working", "approval", "idle"].includes(v.status) && v.pid);
+    if (dup && !allowDuplicate && !resume) throw Object.assign(new Error(`${agentName(agent)} is already running in ${startProject?.name}. Open it, or confirm a second session.`), { status: 409, body: { duplicate: dup.id } });
     if (resume && list().some((v) => v.sessionId === resume && v.pid)) throw Object.assign(new Error("That session is already open in a running process."), { status: 409 });
     const agy = agent === "gemini" ? resolveBinary(cfg.antigravityBinary || "agy") : null;
     if (agy && !agy.includes("/")) throw Object.assign(new Error("Install Antigravity CLI (agy) on this machine first."), { status: 409 });
     if (agy && mode === "unattended") throw Object.assign(new Error("Choose an interactive Antigravity permission mode."), { status: 400 });
-    if (agy && resume && !list().some((v) => v.agent === "gemini" && v.project === p.id && v.sessionId === resume))
+    if (agy && resume && !list().some((v) => v.agent === "gemini" && v.cwd === startDir && v.sessionId === resume))
       throw Object.assign(new Error("That Antigravity conversation does not belong to this project."), { status: 409 });
-    const conflict = list({ includeEnded: false }).find((v) => v.project === p.id && v.pid && (v.agent === "gemini" || agy));
+    const conflict = agy && list({ includeEnded: false }).find((v) => v.cwd === startDir && v.pid && v.agent === "gemini");
     if (conflict && mode !== "plan" && mode !== "read-only")
       throw Object.assign(new Error("An agent is already using this workspace. Open that session or start in a separate checkout."), { status: 409, body: { duplicate: conflict.id } });
     const id = crypto.randomUUID();
-    const pdir = previewDir ? previewDir(p.id) : null;
+    const pdir = previewDir ? previewDir(startProject?.id || "home") : null;
     if (pdir) fs.mkdirSync(pdir, { recursive: true });
     const binPath = { claude: cfg.claudeBinary, codex: cfg.codexBinary, gemini: agy }[agent];
     const binDir = path.dirname(binPath);
@@ -555,14 +621,15 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     if (runtime === "structured") {
       const sessionObj = {
         key: `${agent}:${resume || id}`, agent, sessionId: resume || id, transcript: null,
-        cwd: p.path, cwdProject: p.id, project: p.id, title: prompt.slice(0, 120) || p.name,
+        cwd: startDir, workdir: startDir, cwdProject: startProject?.id || null, project: startProject?.id || null,
+        title: autoTitle(prompt) || "New session", untitled: !prompt,
         lastPrompt: prompt || null, lastMessage: null, lastActivity: Date.now(), startedAt: Date.now(),
         model: model || null, effort: effort || null, turn: prompt ? "working" : "idle",
         counts: { edits: 0, commands: 0, images: 0, errors: 0 }, lastEvent: null,
         managed: { id, tmux: null, structured: true }, mode: "structured", pid: null, tmux: null,
       };
       const runner = createStructuredRunner({
-        agent, id, sessionId: resume || id, cwd: p.path, project: p.id, binary: binPath,
+        agent, id, sessionId: resume || id, cwd: startDir, project: startProject?.id || null, binary: binPath,
         mode, model, effort, resume, env: baseEnv,
         onEvent: (ev) => {
           sessionObj.lastActivity = Date.now();
@@ -598,8 +665,8 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       structuredRunners.set(sessionObj.key, runner);
       metaUpsert.run(sessionObj.key, null, 0, model || null, effort || null, "structured", Date.now());
       db.raw.prepare("INSERT INTO managed_agents(id,agent,project,cwd,tmux,session_id,created_at,title) VALUES(?,?,?,?,?,?,?,?)")
-        .run(id, agent, p.id, p.path, `structured:${id}`, sessionObj.sessionId, Date.now(), prompt.slice(0, 200) || null);
-      events.emit({ kind: "agent.started", project: p.id, session: sessionObj.key, title: `Started ${agentName(agent)} in ${p.name}${resume ? " (resumed)" : ""}`, detail: { runtime: "structured", prompt: prompt.slice(0, 2000), mode, model, effort } });
+        .run(id, agent, startProject?.id || "home", startDir, `structured:${id}`, sessionObj.sessionId, Date.now(), prompt.slice(0, 200) || null);
+      events.emit({ kind: "agent.started", project: startProject?.id || null, session: sessionObj.key, title: `Started ${agentName(agent)} in ${placeName}${resume ? " (resumed)" : ""}`, detail: { runtime: "structured", prompt: prompt.slice(0, 2000), mode, model, effort } });
       // Route the first turn using the provider-assigned session ID, including
       // image attachments and tool output emitted before the initial RPC returns.
       if (prompt || attachments?.length) {
@@ -608,12 +675,12 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
           firstTurn.catch((err) => record(sessionObj, { kind: "agent.error", key: `launch-error:${id}`, title: err.message, detail: {} }, { quiet: false }));
         } else await firstTurn;
       }
-      watcher?.activate(p.id).catch(() => {});
+      if (startProject) watcher?.activate(startProject.id).catch(() => {});
       return { id, tmux: null, sessionKey: sessionObj.key, runtime: "structured" };
     }
 
     // ---------- Interactive tmux TUI fallback runtime ----------
-    const name = `mc-${agent}-${p.id.slice(0, 24)}-${id.slice(0, 4)}`;
+    const name = `mc-${agent}-${String(startProject?.id || "home").replace(/[^a-z0-9-]/gi, "-").slice(0, 24)}-${id.slice(0, 4)}`;
     let cmd;
     if (agent === "claude") {
       const args = [cfg.claudeBinary];
@@ -647,25 +714,30 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       pre = `set -a; . ${shq(f)}; set +a; rm -f ${shq(f)}; `;
     }
     const previewEnv = `export ${SESSION_MARKER}=${shq(id)}; ` + (pdir ? `export MUSA_PREVIEW_DIR=${shq(pdir)}; ` : "");
-    await tmux.newSession(name, p.path, `bash -lc ${shq(`${pre}${previewEnv}export PATH=${shq(env.PATH)}:"$PATH"; exec ${cmd}`)}`, { width: SIZE.w, height: SIZE.h });
+    await tmux.newSession(name, startDir, `bash -lc ${shq(`${pre}${previewEnv}export PATH=${shq(env.PATH)}:"$PATH"; exec ${cmd}`)}`, { width: SIZE.w, height: SIZE.h });
     db.raw.prepare("INSERT INTO managed_agents(id,agent,project,cwd,tmux,session_id,created_at,title) VALUES(?,?,?,?,?,?,?,?)")
-      .run(id, agent, p.id, p.path, name, agent === "claude" ? (resume || id) : resume, Date.now(), prompt.slice(0, 200) || null);
+      .run(id, agent, startProject?.id || "home", startDir, name, agent === "claude" ? (resume || id) : resume, Date.now(), prompt.slice(0, 200) || null);
     const failure = await startupFailure(name);
     if (failure) {
       db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), id);
       await tmux.kill(name);
-      events.emit({ kind: "agent.error", project: p.id, session: null, title: `${agentName(agent)} didn't start in ${p.name}`, detail: { output: failure.output, exitCode: failure.status, tmux: name }, notify: false });
+      events.emit({ kind: "agent.error", project: startProject?.id || null, session: null, title: `${agentName(agent)} didn't start in ${placeName}`, detail: { output: failure.output, exitCode: failure.status, tmux: name }, notify: false });
       throw Object.assign(new Error(`${agentName(agent)} exited straight away${failure.status != null ? ` (exit ${failure.status})` : ""}: ${failure.output.split("\n").filter(Boolean).slice(-3).join(" · ") || "no output"}`), { status: 502, body: { output: failure.output } });
     }
     const known = resume || agent === "claude" ? `${agent}:${resume || id}` : null;
-    events.emit({ kind: "agent.started", project: p.id, session: known, title: `Started ${agentName(agent)} in ${p.name}${resume ? " (resumed)" : ""}`, detail: { tmux: name, prompt: prompt.slice(0, 2000), mode, model, effort } });
-    watcher?.activate(p.id).catch(() => {});
+    events.emit({ kind: "agent.started", project: startProject?.id || null, session: known, title: `Started ${agentName(agent)} in ${placeName}${resume ? " (resumed)" : ""}`, detail: { tmux: name, prompt: prompt.slice(0, 2000), mode, model, effort } });
+    if (startProject) watcher?.activate(startProject.id).catch(() => {});
     setTimeout(() => pollProcesses().catch(() => {}), 1500);
     return { id, tmux: name, sessionKey: known, runtime: "tmux" };
   }
 
   async function send(id, text, { attachments = [] } = {}) {
     const s = get(id);
+    if (s.untitled && String(text || "").trim()) {
+      s.untitled = false;
+      s.title = autoTitle(text) || s.title;
+      events.emit({ kind: "agent.updated", project: s.project, session: s.key, title: `Named ${s.title}`, detail: { title: s.title, auto: true }, persist: false });
+    }
     const runner = structuredRunners.get(s.key);
     if (runner) {
       if (prompts.get(s.key)) throw Object.assign(new Error("The agent is waiting for an approval answer first."), { status: 409 });

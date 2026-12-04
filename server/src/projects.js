@@ -6,6 +6,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { expand } from "./config.js";
 
+export const HOME_ID = "home";
+export const ROOT_ID = "root";
+const within = (base, p) => base === "/" ? p.startsWith("/") : p === base || p.startsWith(base + "/");
+
 export function slug(name) {
   return String(name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project";
 }
@@ -107,8 +111,19 @@ export function createProjects(cfg) {
     return cache;
   }
 
+  // Built-in locations that are not projects: the account's home directory
+  // and the whole filesystem. Agent sessions start in home and may go
+  // anywhere the account can; the desktop's Files, Code and Photos address
+  // any path through "root". They are never listed, watched or proxied.
+  const builtins = {
+    home: { id: HOME_ID, name: "Home", path: fs.realpathSync(cfg.sessionHome || expand("~")), kind: "folder", version: null, git: false, github: null, previews: [], virtual: true },
+    root: { id: ROOT_ID, name: "Computer", path: "/", kind: "folder", version: null, git: false, github: null, previews: [], virtual: true },
+  };
+
   function get(id) {
+    if (builtins[id]) return builtins[id];
     const p = all().get(id);
+    if (!p && adhoc.has(id)) return adhoc.get(id);
     if (!p) throw Object.assign(new Error(`Unknown project ${id}`), { status: 404 });
     return p;
   }
@@ -130,26 +145,59 @@ export function createProjects(cfg) {
 
   function isSecret(rel) { return cfg.secretRegexps.some((r) => r.test(rel)); }
 
+  // Git repositories found outside the configured roots (an agent working in
+  // /srv/x or ~/scratch/y) get an ad-hoc project so Git and GitHub work there
+  // too. Only directories that really contain .git qualify.
+  const adhoc = new Map();
+  function gitRootOf(dir) {
+    let d = dir;
+    for (let i = 0; i < 40 && d && d !== "/"; i++) {
+      if (fs.existsSync(path.join(d, ".git"))) return d;
+      d = path.dirname(d);
+    }
+    return null;
+  }
+  function repoFor(absPath) {
+    let dir;
+    try { dir = fs.realpathSync(absPath); } catch { return null; }
+    try { if (!fs.statSync(dir).isDirectory()) dir = path.dirname(dir); } catch { return null; }
+    const root = gitRootOf(dir);
+    if (!root) return null;
+    const known = [...all().values()].find((p) => p.path === root);
+    if (known) return known;
+    if (excluded.has(root)) return null;
+    const existing = [...adhoc.values()].find((p) => p.path === root);
+    if (existing) return existing;
+    let id = "repo-" + slug(path.basename(root));
+    if (all().has(id) || adhoc.has(id) || builtins[id]) id = slug(`repo-${path.basename(path.dirname(root))}-${path.basename(root)}`);
+    const kind = detectKind(root);
+    const p = { id, name: path.basename(root), path: root, kind, version: projectVersion(root, kind), git: true, github: githubRepo(root), previews: [], adhoc: true };
+    adhoc.set(id, p);
+    return p;
+  }
+
+
   // Resolve a project-relative path, refusing escapes (.., symlinks out) and secrets.
   function resolveInside(id, rel = "", { mustExist = true, allowSecret = false } = {}) {
     const p = get(id);
     const clean = String(rel || "").replace(/^\/+/, "");
     if (clean.split("/").includes("..")) throw Object.assign(new Error("Path escapes the project"), { status: 400 });
     const full = path.resolve(p.path, clean);
-    if (full !== p.path && !full.startsWith(p.path + "/")) throw Object.assign(new Error("Path escapes the project"), { status: 400 });
+    if (!within(p.path, full)) throw Object.assign(new Error("Path escapes the project"), { status: 400 });
     if (!allowSecret && clean && isSecret(clean)) throw Object.assign(new Error("Secret files are not available through Musa Control"), { status: 403 });
     let real = full;
     if (fs.existsSync(full)) {
       real = fs.realpathSync(full);
-      if (real !== p.path && !real.startsWith(p.path + "/")) throw Object.assign(new Error("Symlink points outside the project"), { status: 403 });
+      if (!within(p.path, real)) throw Object.assign(new Error("Symlink points outside the project"), { status: 403 });
     } else if (mustExist) {
       throw Object.assign(new Error("Not found"), { status: 404 });
     } else {
       const parent = fs.existsSync(path.dirname(full)) ? fs.realpathSync(path.dirname(full)) : null;
-      if (parent && parent !== p.path && !parent.startsWith(p.path + "/")) throw Object.assign(new Error("Path escapes the project"), { status: 403 });
+      if (parent && !within(p.path, parent)) throw Object.assign(new Error("Path escapes the project"), { status: 403 });
     }
     return { project: p, full: real, rel: path.relative(p.path, real) };
   }
 
-  return { all, get, details, forPath, resolveInside, isSecret, refresh: () => { cache = null; } };
+  const isBuiltin = (id) => Boolean(builtins[id]);
+  return { all, get, details, forPath, resolveInside, isSecret, repoFor, isBuiltin, home: builtins.home, refresh: () => { cache = null; } };
 }

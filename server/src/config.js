@@ -153,6 +153,8 @@ export function loadConfig(overrides = {}) {
   cfg.dataDir = expand(cfg.dataDir);
   cfg.authorizedKeysFile = expand(cfg.authorizedKeysFile);
   cfg.home = HOME;
+  // Where new agent sessions start (the account's home; tests point it elsewhere).
+  cfg.sessionHome = cfg.sessionHome ? expand(cfg.sessionHome) : HOME;
   fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
   cfg.secretRegexps = cfg.secretPatterns.map((p) => new RegExp(p, "i"));
   cfg.claudeBinary = resolveBinary(cfg.claudeBinary);
