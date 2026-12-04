@@ -247,7 +247,10 @@ final class AgentDesktopTab: Identifiable {
     /// The window area (above the dock) in points, reported by the desktop
     /// view; background tabs keep the last size so their windows place well.
     var windowArea: CGSize = CGSize(width: 1180, height: 680) {
-        didSet { if oldValue != windowArea { fitWindowsToArea() } }
+        didSet {
+            // Only real size changes (rotation, Split View) re-fit windows.
+            if abs(oldValue.width - windowArea.width) > 1 || abs(oldValue.height - windowArea.height) > 1 { fitWindowsToArea() }
+        }
     }
     var metrics: WindowLayout.Metrics { WindowLayout.Metrics(canvas: windowArea) }
     /// Where a window being dragged would snap (drawn as a translucent preview).

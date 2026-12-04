@@ -338,9 +338,16 @@ struct VirtualDesktopView: View {
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .coordinateSpace(name: "desktopCanvas")
             .onAppear { canvasSize = size; if size.width >= 700 { tab.windowArea = area } }
-            .onChange(of: size) { _, newSize in
+            .onChange(of: size) { old, newSize in
                 canvasSize = newSize
-                if newSize.width >= 700 { tab.windowArea = CGSize(width: newSize.width, height: max(newSize.height - Self.dockReserve, 200)) }
+                // Only a width change (rotation, Split View) re-fits windows. The
+                // on-screen keyboard changes only the height: re-fitting then
+                // moves the focused field, which moves the keyboard avoidance
+                // again — a layout loop that froze the app. Windows still
+                // scale with the space left above the keyboard.
+                if newSize.width >= 700, abs(old.width - newSize.width) > 1 || tab.windowArea.width < 1 {
+                    tab.windowArea = CGSize(width: newSize.width, height: max(newSize.height - Self.dockReserve, 200))
+                }
             }
         }
         .clipped()
@@ -374,7 +381,9 @@ private struct DesktopWindowChrome<Content: View>: View {
     @GestureState private var resize: (edges: Edges, delta: CGSize)? = nil
     @State private var lastZone: WindowLayout.SnapZone? = nil
 
-    private var metrics: WindowLayout.Metrics { WindowLayout.Metrics(canvas: area) }
+    /// The tab's stable desktop size (not the live one, which shrinks while
+    /// the on-screen keyboard is up), so a clamp never fights the keyboard.
+    private var metrics: WindowLayout.Metrics { tab.windowArea.width >= 1 ? tab.metrics : WindowLayout.Metrics(canvas: area) }
 
     /// The window's rect (normalized) with the gesture in progress applied.
     private var liveRect: CGRect {
