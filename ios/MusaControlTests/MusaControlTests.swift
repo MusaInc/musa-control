@@ -558,9 +558,11 @@ final class DesktopWindowAndPathTests: XCTestCase {
         XCTAssertTrue(inside(p, m))
         for canvas in [CGSize(width: 1366, height: 900), CGSize(width: 820, height: 1050)] {
             let mm = WindowLayout.Metrics(canvas: canvas)
-            for n in 1...8 {
+            // Up to what fits at minimum size (beyond that, extras cascade).
+            for n in 1...5 {
                 let t = WindowLayout.tile(count: n, leadColumn: true, mm)
                 XCTAssertEqual(t.count, n)
+                for r in t { XCTAssertGreaterThanOrEqual(r.width * canvas.width, 339.9, "cell under minimum width (n=\(n))") }
                 for (i, a) in t.enumerated() {
                     XCTAssertTrue(inside(a, mm))
                     for b in t[(i + 1)...] { XCTAssertFalse(a.insetBy(dx: 1e-6, dy: 1e-6).intersects(b), "tiles overlap (n=\(n))") }

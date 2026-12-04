@@ -145,34 +145,52 @@ enum WindowLayout {
 
     /// Arranges `count` windows to fill the desktop without overlapping. With
     /// `leadColumn`, the first window (the agent chat) gets a full-height
-    /// column on the left and the rest share the remaining space.
+    /// column on the left and the rest share the remaining space. No cell is
+    /// smaller than the minimum window size (so nothing gets widened into its
+    /// neighbour); only when even that can't fit do extra windows cascade.
     static func tile(count: Int, leadColumn: Bool, _ m: Metrics) -> [CGRect] {
         guard count > 0 else { return [] }
-        let b = m.bounds
+        let b = m.bounds, minS = m.minSize
         if count == 1 { return [b] }
+        func fits(_ n: CGFloat, _ size: CGFloat, _ gap: CGFloat) -> Int { max(1, Int(((n + gap) / (size + gap)) + 1e-9)) }
         var rects: [CGRect] = []
         var area = b
         var remaining = count
         if leadColumn {
-            // About a third of the width, readable but never dominant.
-            let w = min(max(b.width * 0.34, m.minSize.width), b.width * 0.5)
-            rects.append(CGRect(x: b.minX, y: b.minY, width: w, height: b.height))
-            area = CGRect(x: b.minX + w + m.gapX, y: b.minY, width: b.width - w - m.gapX, height: b.height)
-            remaining -= 1
+            // About a third of the width, readable but never dominant, and
+            // never so wide that the other windows drop below minimum width.
+            var w = min(max(b.width * 0.34, minS.width), b.width * 0.5)
+            w = min(w, b.width - minS.width - m.gapX)
+            if w >= minS.width - 1e-9 {
+                rects.append(CGRect(x: b.minX, y: b.minY, width: w, height: b.height))
+                area = CGRect(x: b.minX + w + m.gapX, y: b.minY, width: b.width - w - m.gapX, height: b.height)
+                remaining -= 1
+            }
         }
-        // Grid for the rest: more columns on wide areas, more rows on tall ones.
+        let maxCols = fits(area.width, minS.width, m.gapX), maxRows = fits(area.height, minS.height, m.gapY)
+        let gridCount = min(remaining, maxCols * maxRows)
+        // Grid: more columns on wide areas, more rows on tall ones.
         let aspect = (area.width * m.canvas.width) / max(area.height * m.canvas.height, 1)
-        var cols = max(1, Int((Double(remaining) * Double(aspect)).squareRoot().rounded()))
-        cols = min(cols, remaining)
-        let rows = Int((Double(remaining) / Double(cols)).rounded(.up))
+        var cols = max(1, Int((Double(gridCount) * Double(aspect)).squareRoot().rounded()))
+        cols = min(cols, gridCount, maxCols)
+        var rows = Int((Double(gridCount) / Double(cols)).rounded(.up))
+        if rows > maxRows { rows = maxRows; cols = min(maxCols, Int((Double(gridCount) / Double(rows)).rounded(.up))) }
         let cellH = (area.height - CGFloat(rows - 1) * m.gapY) / CGFloat(rows)
-        for i in 0..<remaining {
+        var cells: [CGRect] = []
+        for i in 0..<gridCount {
             let row = i / cols
             // The last row's windows widen to fill it.
-            let inRow = row == rows - 1 ? remaining - row * cols : cols
+            let inRow = row == rows - 1 ? gridCount - row * cols : cols
             let col = i - row * cols
             let cellW = (area.width - CGFloat(inRow - 1) * m.gapX) / CGFloat(inRow)
-            rects.append(CGRect(x: area.minX + CGFloat(col) * (cellW + m.gapX), y: area.minY + CGFloat(row) * (cellH + m.gapY), width: cellW, height: cellH))
+            cells.append(CGRect(x: area.minX + CGFloat(col) * (cellW + m.gapX), y: area.minY + CGFloat(row) * (cellH + m.gapY), width: cellW, height: cellH))
+        }
+        rects += cells
+        // Too many windows for the screen: the rest cascade over the grid.
+        for j in 0..<(remaining - gridCount) {
+            let base = cells[j % cells.count]
+            let off = CGFloat(j / cells.count + 1) * 24
+            rects.append(clamp(base.offsetBy(dx: off / m.canvas.width, dy: off / m.canvas.height), m))
         }
         return rects
     }
