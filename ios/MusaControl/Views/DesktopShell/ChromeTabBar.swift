@@ -145,11 +145,7 @@ struct ChromeTabBar: View {
         // Named after the conversation (or the user's own name for it), never a project.
         let titleText = tab.customTitle ?? agent?.customTitle ?? agent?.title ?? "New session"
         // No live process means it isn't working, whatever its last turn said.
-        let status: String = {
-            guard let a = agent else { return "idle" }
-            if !a.isLive && ["working", "approval", "idle", "paused"].contains(a.status) { return "ended" }
-            return a.status
-        }()
+        let status = agent?.displayStatus ?? "idle"
 
         return HStack(spacing: 7) {
             // Agent identity, with its status as a dot on the corner.

@@ -40,6 +40,14 @@ struct LiveTerminalStageView: View {
         return entry.output
     }
 
+    /// The command the agent is waiting on approval for: the newest one that
+    /// hasn't finished while an approval request is open. Shown in yellow,
+    /// never as running or failed.
+    private func awaitsApproval(_ entry: LiveTerminalEntry) -> Bool {
+        guard entry.isRunning, activeAgent?.approval != nil else { return false }
+        return engine.terminalEntries.last(where: { $0.isRunning })?.id == entry.id
+    }
+
     private var isGenuineLiveStream: Bool {
         guard let entry = activeEntry else { return false }
         if !entry.isRunning { return false }
@@ -127,7 +135,21 @@ struct LiveTerminalStageView: View {
     private var terminalHeader: some View {
         HStack(spacing: 8) {
             if let entry = activeEntry {
-                if entry.isRunning {
+                if awaitsApproval(entry) {
+                    Button {
+                        app.desktopTabs.tab(for: engine.activeSessionId ?? "")?.focusWindow(.chat, userInitiated: false)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "hand.raised.fill").font(.system(size: 10.5))
+                            Text("Needs your approval").font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.yellow)
+                        .padding(.horizontal, 7).padding(.vertical, 2.5)
+                        .background(Theme.yellow.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("terminal.awaitingApproval")
+                } else if entry.isRunning {
                     HStack(spacing: 5) {
                         Circle()
                             .fill(Theme.green)
@@ -292,13 +314,20 @@ struct LiveTerminalStageView: View {
     // MARK: - Helpers
 
     private var promptPrefix: String {
-        let proj = app.project(action?.projectId ?? app.activeProjectId)?.name ?? "workspace"
+        // Where the agent is: its repository, else its folder (~ for home).
+        if let a = activeAgent {
+            if let r = a.repo { return "\(r.name) $" }
+            if let dir = a.workdir ?? a.cwd { return "\(PathText.place(dir, home: app.homePath)) $" }
+        }
+        let proj = app.project(action?.projectId)?.name ?? "~"
         return "\(proj) $"
     }
 
     private func statusIndicator(for entry: LiveTerminalEntry) -> some View {
         Group {
-            if entry.isRunning {
+            if awaitsApproval(entry) {
+                Circle().fill(Theme.yellow).frame(width: 6, height: 6)
+            } else if entry.isRunning {
                 Circle().fill(Theme.green).frame(width: 6, height: 6)
             } else if entry.ok == false {
                 Circle().fill(Theme.red).frame(width: 6, height: 6)

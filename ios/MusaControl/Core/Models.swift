@@ -256,6 +256,12 @@ struct Agent: Codable, Identifiable, Hashable {
     let repo: AgentRepo?
 
     var isLive: Bool { ["working", "approval", "idle", "paused"].contains(status) && pid != nil }
+    /// The status every view shows: a session without a live process is
+    /// "ended", whatever its last turn said, so nothing looks busy when idle.
+    var displayStatus: String {
+        if pid == nil && ["working", "approval", "idle", "paused"].contains(status) { return "ended" }
+        return status
+    }
     var isArchived: Bool { archived == true }
     var isStructured: Bool { runtime == "structured" || managed?.structured == true }
     var icon: String { agent == "gemini" ? "sparkles" : agent == "claude" ? "sparkle" : "terminal" }

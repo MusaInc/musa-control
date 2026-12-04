@@ -154,7 +154,7 @@ struct VirtualDesktopView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("desktop.approval")
         } else if let act = tab.engine.currentAction {
-            let working = agent?.status == "working"
+            let working = agent?.displayStatus == "working"
             let replaying = tab.controlMode == .manual && !tab.engine.isAtLatest
             HStack(spacing: 6) {
                 if replaying {

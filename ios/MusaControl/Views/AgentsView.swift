@@ -235,6 +235,9 @@ struct AgentDetail: View {
     /// Inside a desktop window: one compact header line, the approval card next
     /// to the composer, and every pixel left for the conversation.
     var embedded: Bool = false
+    /// The tallest the in-flow approval card may get (embedded), so the
+    /// composer always stays on screen in short windows.
+    var approvalCap: CGFloat = 340
     @Environment(AppModel.self) private var app
     @State private var confirmEnd = false
     @State private var showScreenSheet = false
@@ -263,7 +266,7 @@ struct AgentDetail: View {
                     ApprovalCard(agent: agent, prompt: p)
                         .padding(.horizontal, 10).padding(.vertical, 8)
                 }
-                .frame(maxHeight: 340)
+                .frame(maxHeight: approvalCap)
                 .fixedSize(horizontal: false, vertical: true)
                 .background(Theme.yellow.opacity(0.06))
                 .overlay(alignment: .top) { Rectangle().fill(Theme.yellow.opacity(0.35)).frame(height: 1) }
@@ -419,7 +422,7 @@ struct AgentDetail: View {
     /// then the few controls that matter. Text truncates; it never wraps.
     var compactHeader: some View {
         HStack(spacing: 8) {
-            StatusDot(status: agent.status, size: 7)
+            StatusDot(status: agent.displayStatus, size: 7)
             VStack(alignment: .leading, spacing: 1) {
                 Text(agent.title)
                     .font(.system(size: 13, weight: .semibold))
@@ -458,7 +461,7 @@ struct AgentDetail: View {
     }
 
     var compactSubtitle: String {
-        if agent.status == "approval" || agent.status == "working" || agent.status == "paused" { return nowText }
+        if ["approval", "working", "paused"].contains(agent.displayStatus) { return nowText }
         var parts = [agent.agentName]
         if let m = agent.model, !m.isEmpty { parts.append(m) }
         if let place = placeLabel { parts.append(place) }

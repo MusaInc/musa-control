@@ -730,7 +730,7 @@ private struct DesktopChatApp: View {
     var body: some View {
         GeometryReader { geo in
             if let agent = app.agent(tab.sessionId) {
-                AgentDetail(agent: agent, onBack: nil, embedded: true).id(agent.id)
+                AgentDetail(agent: agent, onBack: nil, embedded: true, approvalCap: max(130, geo.size.height * 0.42)).id(agent.id)
                     .environment(\.compactLayout, geo.size.width < 600)
             } else {
                 EmptyNote(
