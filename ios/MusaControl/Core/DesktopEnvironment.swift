@@ -287,7 +287,9 @@ final class AgentDesktopTab: Identifiable {
     var directorCaption: String? = nil
     var scene: ActivityScene = .idle
     /// The desktop rearranges its windows to suit the agent's work.
-    var autoArrange: Bool = true
+    /// Off by default in 0.7.0 while an intermittent stall in automatic
+    /// arrangement is investigated; the app menu turns it on per desktop.
+    var autoArrange: Bool = false
     /// The user moved or resized a window while following: automatic
     /// arrangement waits until they hand control back (Follow Agent).
     var layoutHeldByUser = false

@@ -766,6 +766,8 @@ final class ActivityDirectorTests: XCTestCase {
     func testUserLayoutIsNeverRearrangedAndPinnedWindowsStay() {
         let tab = AgentDesktopTab(sessionId: "claude:d", projectId: nil, agentType: "claude")
         tab.windowArea = CGSize(width: 1366, height: 820)
+        XCTAssertFalse(tab.canAutoArrange, "off by default in 0.7.0")
+        tab.autoArrange = true
         tab.togglePin(.chat)
         let chatRect = tab.windows[.chat]!.normalizedRect
         XCTAssertTrue(tab.canAutoArrange)
