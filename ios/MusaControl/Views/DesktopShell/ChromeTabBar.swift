@@ -210,8 +210,6 @@ struct ChromeTabBar: View {
                     .transition(.opacity)
             }
         }
-        .hoverEffect(.highlight)
-        .animation(Motion.quick, value: isActive)
         .contentShape(Rectangle())
         .onTapGesture {
             store.selectTab(tab.id)
