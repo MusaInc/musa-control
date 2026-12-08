@@ -680,3 +680,122 @@ final class DisplayWakeTests: XCTestCase {
         XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
     }
 }
+
+/// The Follow Agent director: how real actions are staged, never what they are.
+final class ActivityDirectorTests: XCTestCase {
+    private func act(_ id: Int, _ kind: String, _ d: [String: JSONValue]) -> LiveAction {
+        LiveActivityInterpreter.interpret(TimelineEvent(id: id, ts: Double(id) * 1000, kind: kind, project: "demo", session: "claude:1", title: "t\(id)", detail: .object(d), notify: 0))!
+    }
+
+    func testImportanceAndScenes() {
+        let read = act(1, "agent.read", ["path": .string("/r/a.swift")])
+        let fail = act(2, "agent.command_failed", ["command": .string("npm test"), "output": .string("1 failing")])
+        let edit = act(3, "agent.edit", ["path": .string("/r/b.swift"), "writtenContent": .string("y")])
+        let pass = act(4, "agent.test", ["command": .string("npm test"), "ok": .bool(true)])
+        let cat = act(5, "agent.command", ["command": .string("cat README.md"), "ok": .bool(true), "output": .string("hi")])
+        XCTAssertEqual(ActivityDirector.importance(of: read), .routine)
+        XCTAssertEqual(ActivityDirector.importance(of: edit), .key)
+        XCTAssertEqual(ActivityDirector.importance(of: fail), .key)
+        XCTAssertEqual(ActivityDirector.importance(of: cat), .background)
+        XCTAssertEqual(ActivityDirector.scene(for: [fail, edit]), .debugging, "a failure followed by edits is debugging")
+        XCTAssertEqual(ActivityDirector.scene(for: [fail, edit, pass]), .testing, "a passing run closes debugging")
+        XCTAssertEqual(ActivityDirector.scene(for: [read]), .exploring)
+    }
+
+    func testDirectorHoldsMinorStepsAndArrangesForDebugging() {
+        var d = ActivityDirector()
+        let read = act(1, "agent.read", ["path": .string("/r/a.swift")])
+        let ls = act(2, "agent.command", ["command": .string("ls -la")])
+        let fail = act(3, "agent.command_failed", ["command": .string("npm test")])
+        let edit = act(4, "agent.edit", ["path": .string("/r/a.swift"), "writtenContent": .string("x")])
+        XCTAssertTrue(d.direct(read, now: 0).bringForward)
+        XCTAssertFalse(d.direct(ls, now: 0.3).bringForward, "a routine step doesn't flash another app")
+        let cue = d.direct(fail, now: 0.5)
+        XCTAssertTrue(cue.bringForward)
+        XCTAssertEqual(cue.arrangement, .split(primary: .code, secondary: .terminal, ratio: 0.58))
+        let next = d.direct(edit, now: 1)
+        XCTAssertNil(next.arrangement, "no rearrangement within one scene")
+        XCTAssertTrue(next.caption.hasPrefix("Debugging"))
+    }
+
+    func testSkimKeepsEveryMeaningfulStep() {
+        let r1 = act(1, "agent.read", ["path": .string("/a")]), r2 = act(2, "agent.read", ["path": .string("/b")])
+        let e = act(3, "agent.edit", ["path": .string("/a"), "writtenContent": .string("x")])
+        let r3 = act(4, "agent.read", ["path": .string("/c")]), f = act(5, "agent.command_failed", ["command": .string("make")])
+        XCTAssertEqual(ActivityDirector.skim([r1, r2, e, r3, f]).map(\.id), [r2.id, e.id, r3.id, f.id])
+    }
+
+    func testChaptersGroupAFixedFailure() {
+        let h = [act(1, "agent.read", ["path": .string("/r/a.swift")]),
+                 act(2, "agent.command_failed", ["command": .string("npm test")]),
+                 act(3, "agent.edit", ["path": .string("/r/b.swift"), "writtenContent": .string("y")]),
+                 act(4, "agent.test", ["command": .string("npm test"), "ok": .bool(true)])]
+        let c = ActivityChapters.build(h)
+        XCTAssertEqual(c.map(\.scene), [.exploring, .debugging])
+        XCTAssertTrue(c[1].resolved)
+        XCTAssertEqual(c[1].indexes, [1, 2, 3])
+    }
+
+    func testStageAndOverviewGeometry() {
+        let m = WindowLayout.Metrics(canvas: CGSize(width: 1366, height: 900))
+        let st = WindowLayout.stage(.split(primary: .code, secondary: .terminal, ratio: 0.58), chatColumn: true, m)
+        XCTAssertEqual(Set(st.keys), [.chat, .code, .terminal])
+        let rs = Array(st.values)
+        for (i, a) in rs.enumerated() { for b in rs[(i + 1)...] { XCTAssertFalse(a.insetBy(dx: 1e-6, dy: 1e-6).intersects(b)) } }
+        XCTAssertGreaterThan(st[.code]!.width, st[.terminal]!.width)
+        let tall = WindowLayout.stage(.split(primary: .code, secondary: .terminal, ratio: 0.58), chatColumn: true,
+                                      WindowLayout.Metrics(canvas: CGSize(width: 820, height: 1100)))
+        XCTAssertNil(tall[.chat]); XCTAssertLessThan(tall[.code]!.maxY, tall[.terminal]!.minY)
+        let ov = WindowLayout.overview([CGRect(x: 0, y: 0, width: 0.5, height: 1), CGRect(x: 0.5, y: 0, width: 0.5, height: 1), CGRect(x: 0, y: 0, width: 1, height: 0.5)], canvas: m.canvas)
+        for (i, a) in ov.enumerated() {
+            XCTAssertTrue(CGRect(x: 0, y: 0, width: 1, height: 1).contains(a))
+            for b in ov[(i + 1)...] { XCTAssertFalse(a.intersects(b)) }
+        }
+    }
+
+    func testPointerTravelsAnArcWithFittsTiming() {
+        let p = CursorPath(from: CGPoint(x: 0.1, y: 0.1), to: CGPoint(x: 0.9, y: 0.8))
+        XCTAssertEqual(p.point(at: 0), p.from); XCTAssertEqual(p.point(at: 1), p.to)
+        let size = CGSize(width: 1366, height: 820)
+        XCTAssertGreaterThan(p.duration(in: size), CursorPath(from: .zero, to: CGPoint(x: 0.02, y: 0)).duration(in: size))
+        XCTAssertLessThanOrEqual(p.duration(in: size), 0.62)
+    }
+
+    /// Moving a window by hand stops automatic arrangement until Follow Agent.
+    @MainActor
+    func testUserLayoutIsNeverRearrangedAndPinnedWindowsStay() {
+        let tab = AgentDesktopTab(sessionId: "claude:d", projectId: nil, agentType: "claude")
+        tab.windowArea = CGSize(width: 1366, height: 820)
+        tab.togglePin(.chat)
+        let chatRect = tab.windows[.chat]!.normalizedRect
+        XCTAssertTrue(tab.canAutoArrange)
+        tab.applyArrangement(.split(primary: .code, secondary: .terminal, ratio: 0.6))
+        XCTAssertEqual(tab.windows[.chat]?.normalizedRect, chatRect, "pinned window keeps its place")
+        XCTAssertEqual(tab.windows[.terminal]?.isOpen, true)
+        XCTAssertEqual(tab.openWindowsSorted.last?.id, .chat, "pinned window floats on top")
+        tab.updateWindowRect(.code, to: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.4), userInitiated: true)
+        XCTAssertTrue(tab.layoutHeldByUser)
+        XCTAssertFalse(tab.canAutoArrange)
+        tab.returnToAgentControl()
+        XCTAssertTrue(tab.canAutoArrange)
+    }
+
+    /// Replay redraws history without dispatching live desktop navigation.
+    @MainActor
+    func testReplayStepsHistoryWithoutLiveDispatch() async throws {
+        let e = LiveActivityEngine()
+        e.speed = .instant
+        e.ingest(TimelineEvent(id: 1, ts: 1, kind: "agent.read", project: nil, session: nil, title: "r", detail: .object(["path": .string("/a")]), notify: 0))
+        e.ingest(TimelineEvent(id: 2, ts: 2, kind: "agent.read", project: nil, session: nil, title: "r", detail: .object(["path": .string("/b")]), notify: 0))
+        e.catchUpInstantly()
+        var live = 0, replayed: [String] = []
+        e.onPresent = { _ in live += 1 }
+        e.onReplayStep = { replayed.append($0.id) }
+        e.startReplay(from: 0)
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(replayed, ["1", "2"])
+        XCTAssertEqual(live, 0)
+        XCTAssertFalse(e.isReplaying)
+        XCTAssertEqual(e.historyIndex, 1)
+    }
+}

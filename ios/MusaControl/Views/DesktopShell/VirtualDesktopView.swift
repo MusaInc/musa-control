@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// One independent macOS-inspired Virtual Desktop for a single AI agent tab.
-/// Hosts the wallpaper, translucent top menu bar, movable & resizable windows,
-/// bottom application dock, fullscreen mode, and the animated virtual mouse.
+/// One independent virtual desktop for a single agent tab: wallpaper, a
+/// slim menu bar that says what the agent is doing, real windows (drag,
+/// resize, snap, tile, pin, overview), the dock and the agent's pointer.
 struct VirtualDesktopView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.colorScheme) private var colorScheme
@@ -19,16 +19,20 @@ struct VirtualDesktopView: View {
         VStack(spacing: 0) {
             desktopMenuBar
             if let repo = agent?.repo, app.agents.contains(where: { $0.id != tab.sessionId && $0.isLive && $0.repo?.path == repo.path }) {
-                HStack {
-                    Label("Another session is using " + repo.name, systemImage: "square.stack")
+                HStack(spacing: 8) {
+                    Image(systemName: "square.stack.3d.up").foregroundStyle(Theme.yellow)
+                    Text("Another session is working in \(repo.name)").foregroundStyle(Theme.textDim)
                     Spacer()
-                    Button("New tab in isolated worktree") { Task { await openWorktree(repo.path) } }
+                    Button("Open an isolated worktree") { Task { await openWorktree(repo.path) } }
+                        .buttonStyle(.plain).foregroundStyle(Theme.accent)
                         .disabled(creatingWorktree)
                 }
-                .font(Theme.caption).padding(.horizontal, 12).padding(.vertical, 4)
+                .font(.system(size: 11.5, weight: .medium))
+                .padding(.horizontal, 14).padding(.vertical, 5)
+                .background(Theme.yellow.opacity(0.08))
             }
             desktopCanvas
-                .simultaneousGesture(TapGesture().onEnded { tab.takeManualControl() })
+                .simultaneousGesture(TapGesture().onEnded { if !tab.showOverview { tab.takeManualControl() } })
                 .simultaneousGesture(DragGesture(minimumDistance: 6).onChanged { _ in
                     tab.takeManualControl()
                 })
@@ -62,7 +66,7 @@ struct VirtualDesktopView: View {
         } catch { worktreeError = (created.map { "Worktree created at " + $0 + ". " } ?? "") + error.localizedDescription }
     }
 
-    // MARK: - Compact Top Menu Bar
+    // MARK: - Menu Bar
 
     /// Where the agent is working right now: its repository, else its folder.
     private var placeText: String? {
@@ -77,17 +81,22 @@ struct VirtualDesktopView: View {
             appMenu
 
             if let placeText {
-                Label(placeText, systemImage: agent?.repo != nil ? "arrow.triangle.branch" : "folder")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Theme.textDim)
-                    .lineLimit(1).truncationMode(.middle)
-                    .frame(maxWidth: 220, alignment: .leading)
-                    .accessibilityIdentifier("desktop.place")
+                HStack(spacing: 4) {
+                    Image(systemName: agent?.repo != nil ? "arrow.triangle.branch" : "folder")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(placeText)
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Theme.textDim)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(maxWidth: 200, alignment: .leading)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("desktop.place")
             }
 
             if tab.fullscreenApp != nil {
                 Button {
-                    withAnimation(.snappy(duration: 0.22)) { tab.fullscreenApp = nil }
+                    withAnimation(Motion.snap) { tab.fullscreenApp = nil }
                 } label: {
                     Label("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left")
                         .font(.system(size: 11, weight: .semibold))
@@ -103,43 +112,62 @@ struct VirtualDesktopView: View {
                 .layoutPriority(-1)
             Spacer(minLength: 8)
 
-            HStack(spacing: 6) {
-                controlToggle
-                if tab.controlMode == .manual || tab.engine.queuedCount > 0 { historyStepper }
-                Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        tab.focusWindow(.chat, userInitiated: true)
-                    }
-                } label: {
-                    Image(systemName: "bubble.left.and.bubble.right.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(tab.focusedApp == .chat ? Theme.accent : Theme.textDim)
-                        .frame(width: 30, height: 26)
-                        .background(tab.focusedApp == .chat ? Theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+            HStack(spacing: 4) {
+                FollowControl(tab: tab)
+                if tab.controlMode == .manual && !tab.engine.isReplaying { historyStepper }
+                menuBarButton("clock.arrow.circlepath", "Activity timeline", active: tab.showTimeline, id: "desktop.timeline") {
+                    withAnimation(Motion.panel) { tab.showTimeline.toggle() }
                 }
-                .buttonStyle(.plain)
-                .hoverEffect(.highlight)
-                .help("Agent Chat")
-                .accessibilityLabel("Agent Chat")
+                menuBarButton("rectangle.3.group", "Show all windows", active: tab.showOverview, id: "desktop.overview") {
+                    withAnimation(Motion.overview) { tab.showOverview.toggle() }
+                }
+                menuBarButton("bubble.left.and.bubble.right.fill", "Agent Chat", active: tab.focusedApp == .chat, id: "desktop.chat") {
+                    withAnimation(Motion.window) { tab.focusWindow(.chat, userInitiated: true) }
+                }
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 32)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line.opacity(0.7)).frame(height: 0.75) }
+        .frame(height: 34)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 0.5) }
+    }
+
+    private func menuBarButton(_ icon: String, _ label: String, active: Bool, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(active ? Theme.accent : Theme.textDim)
+                .frame(width: 30, height: 26)
+                .background(active ? Theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(id)
     }
 
     private var appMenu: some View {
         Menu {
-            ForEach(DesktopAppKind.allCases) { kind in
-                Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { tab.openApp(kind, userInitiated: true) }
-                } label: { Label(kind.title, systemImage: kind.icon) }
+            Section("Open") {
+                ForEach(DesktopAppKind.allCases) { kind in
+                    Button {
+                        withAnimation(Motion.window) { tab.openApp(kind, userInitiated: true) }
+                    } label: { Label(kind.title, systemImage: kind.icon) }
+                }
             }
-            Divider()
-            Button {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { tab.arrangeWindows() }
-            } label: { Label("Arrange Windows", systemImage: "rectangle.3.group") }
+            Section("Windows") {
+                Button {
+                    withAnimation(Motion.snap) { tab.arrangeWindows() }
+                } label: { Label("Arrange Windows", systemImage: "rectangle.3.group") }
+                Button {
+                    withAnimation(Motion.overview) { tab.showOverview = true }
+                } label: { Label("Show All Windows", systemImage: "square.grid.2x2") }
+                Toggle(isOn: Binding(get: { tab.autoArrange }, set: { tab.autoArrange = $0 })) {
+                    Label("Arrange for the Agent's Work", systemImage: "wand.and.rays")
+                }
+            }
             Menu("Playback Speed") {
                 ForEach(PlaybackSpeed.allCases) { sp in
                     Button { tab.engine.speed = sp } label: {
@@ -155,15 +183,18 @@ struct VirtualDesktopView: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: (tab.fullscreenApp ?? tab.focusedApp ?? .chat).icon)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-                Text((tab.fullscreenApp ?? tab.focusedApp ?? .chat).title)
-                    .font(.system(size: 12.5, weight: .bold))
+            let kind = tab.fullscreenApp ?? tab.focusedApp ?? .chat
+            HStack(spacing: 6) {
+                AppGlyph(kind: kind, size: 18)
+                Text(kind.title)
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.text)
                     .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(Theme.textFaint)
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("desktop.appmenu")
@@ -174,83 +205,50 @@ struct VirtualDesktopView: View {
     @ViewBuilder private var activityIndicator: some View {
         if let approval = agent?.approval {
             Button {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { tab.focusWindow(.chat, userInitiated: true) }
+                withAnimation(Motion.window) { tab.focusWindow(.chat, userInitiated: true) }
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Image(systemName: "hand.raised.fill").font(.system(size: 10.5))
-                    Text("Needs approval: \(approval.question)")
+                    Text("Needs approval · \(approval.question)")
                         .font(.system(size: 11.5, weight: .semibold))
                         .lineLimit(1)
                 }
                 .foregroundStyle(Theme.onAccent)
-                .padding(.horizontal, 10).padding(.vertical, 3)
+                .padding(.horizontal, 11).padding(.vertical, 4)
                 .background(Theme.yellow, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("desktop.approval")
         } else if let act = tab.engine.currentAction {
             let working = agent?.displayStatus == "working"
-            let replaying = tab.controlMode == .manual && !tab.engine.isAtLatest
-            HStack(spacing: 6) {
+            let replaying = tab.engine.isReplaying || (tab.controlMode == .manual && !tab.engine.isAtLatest)
+            let scene = replaying ? ActivityDirector.scene(for: [act]) : tab.scene
+            HStack(spacing: 7) {
+                Image(systemName: scene.icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(scene.color)
+                    .frame(width: 20, height: 20)
+                    .background(scene.color.opacity(0.14), in: Circle())
+                    .symbolEffect(.pulse, isActive: working && !replaying && !reduceMotion)
                 if replaying {
-                    badge("Replay", Theme.textDim)
+                    MiniBadge(text: "Replay", color: Theme.textDim)
                 } else if working {
-                    badge(act.origin == .liveStream ? "Live" : "Now", Theme.green)
+                    MiniBadge(text: scene == .idle ? "Now" : scene.label, color: scene.color)
                 }
                 Text(working || replaying ? act.title : "Last: \(act.title)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(working ? Theme.textDim : Theme.textFaint)
-                    .lineLimit(1).truncationMode(.tail)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(working ? Theme.text : Theme.textFaint)
+                    .lineLimit(1).truncationMode(.middle)
+                if act.origin == .reconstructed && working && !replaying {
+                    Text("reconstructed")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Theme.textFaint)
+                        .help("Shown from the agent's recorded edit or command, not a live stream")
+                }
             }
-            .frame(maxWidth: 420)
+            .frame(maxWidth: 460)
+            .accessibilityElement(children: .combine)
             .accessibilityIdentifier("desktop.activity")
-        }
-    }
-
-    private func badge(_ text: String, _ color: Color) -> some View {
-        Text(text)
-            .font(.system(size: 9.5, weight: .bold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 5).padding(.vertical, 1.5)
-            .background(color.opacity(0.14), in: Capsule())
-    }
-
-    /// Agent Control (the desktop follows the agent) ⇄ Manual (it doesn't).
-    @ViewBuilder private var controlToggle: some View {
-        if tab.controlMode == .manual {
-            Button {
-                withAnimation(.snappy(duration: 0.22)) { tab.returnToAgentControl() }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "cursorarrow.motionlines").font(.system(size: 11, weight: .semibold))
-                    Text(tab.engine.queuedCount > 0 ? "Follow Agent (\(tab.engine.queuedCount))" : "Follow Agent")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(Theme.onAccent)
-                .padding(.horizontal, 10).padding(.vertical, 3.5)
-                .background(Theme.accent, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Let the desktop follow the agent again (⌃⌘L)")
-            .accessibilityIdentifier("desktop.follow.agent")
-        } else {
-            Button {
-                withAnimation(.snappy(duration: 0.2)) { tab.takeManualControl() }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "cursorarrow.rays").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.green)
-                    Text("Following")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Theme.text)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 9).padding(.vertical, 3.5)
-                .background(Theme.green.opacity(0.13), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("The desktop follows the agent. Tap to take manual control (⌃⌘P); the agent keeps working.")
-            .accessibilityIdentifier("desktop.agent.control")
         }
     }
 
@@ -271,6 +269,7 @@ struct VirtualDesktopView: View {
             Text("\(max(1, tab.engine.historyIndex + 1))/\(max(1, tab.engine.history.count))")
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(Theme.textDim)
+                .monospacedDigit()
 
             Button {
                 tab.engine.stepForward()
@@ -284,10 +283,10 @@ struct VirtualDesktopView: View {
             .accessibilityLabel("Next step")
         }
         .padding(.horizontal, 3)
-        .background(Theme.raised.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
+        .background(Theme.raised.opacity(0.75), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 
-    // MARK: - Desktop Canvas (Wallpaper + Windows + Dock + Virtual Mouse)
+    // MARK: - Desktop Canvas (Wallpaper + Windows + Dock + Pointer)
 
     /// Height kept clear for the dock below the windows.
     static let dockReserve: CGFloat = 78
@@ -296,15 +295,19 @@ struct VirtualDesktopView: View {
         GeometryReader { geo in
             let size = geo.size
             let area = CGSize(width: size.width, height: max(size.height - Self.dockReserve, 200))
+            let windowsShown = tab.openWindowsSorted
+            let overview: [DesktopAppKind: CGRect] = tab.showOverview
+                ? Dictionary(uniqueKeysWithValues: zip(windowsShown.map(\.id),
+                    WindowLayout.overview(windowsShown.map(\.normalizedRect), canvas: area)))
+                : [:]
             ZStack(alignment: .topLeading) {
-                // 1. Premium native wallpaper
                 DesktopWallpaperView(wallpaper: tab.wallpaper)
                     .ignoresSafeArea(edges: .bottom)
-                    .onTapGesture {
-                        // Tapping bare wallpaper doesn't steal anything unexpectedly
-                    }
+                    .blur(radius: tab.showOverview && !reduceMotion ? 18 : 0)
+                    .overlay { if tab.showOverview { Theme.scrim.opacity(0.5) } }
+                    .contentShape(Rectangle())
+                    .onTapGesture { if tab.showOverview { withAnimation(Motion.overview) { tab.showOverview = false } } }
 
-                // 2. Fullscreen app, compact single-app layout, or multi-window workspace
                 if let fsApp = tab.fullscreenApp {
                     DesktopAppContentView(kind: fsApp, tab: tab)
                         .frame(width: size.width, height: size.height)
@@ -319,7 +322,8 @@ struct VirtualDesktopView: View {
                             .id(kind)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Theme.bg)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .shadow(color: Theme.shadow, radius: 10, y: 4)
                             .padding(.horizontal, 6)
                             .padding(.top, 6)
                             .transition(.opacity)
@@ -327,37 +331,58 @@ struct VirtualDesktopView: View {
                             .padding(.vertical, 6)
                     }
                 } else {
-                    // Where a dragged window will snap.
                     if let preview = tab.snapPreview {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Theme.accent.opacity(0.14))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.accent.opacity(0.5), lineWidth: 1.5))
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Theme.accent.opacity(0.12))
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.accent.opacity(0.55), lineWidth: 1.5))
                             .frame(width: preview.width * area.width, height: preview.height * area.height)
                             .offset(x: preview.minX * area.width, y: preview.minY * area.height)
                             .allowsHitTesting(false)
                             .zIndex(8_000)
+                            .transition(.opacity)
                     }
 
-                    ForEach(tab.openWindowsSorted) { win in
+                    ForEach(windowsShown) { win in
                         DesktopWindowChrome(
                             window: win,
                             tab: tab,
                             area: area,
-                            isFocused: tab.focusedApp == win.id
+                            isFocused: tab.focusedApp == win.id,
+                            overviewRect: overview[win.id]
                         ) {
                             DesktopAppContentView(kind: win.id, tab: tab)
                         }
-                        .zIndex(win.zIndex)
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.94)),
-                            removal: .opacity.combined(with: .scale(scale: 0.3, anchor: .bottom))
-                        ))
+                        .zIndex(tab.layer(of: win))
+                        .transition(dockTransition(for: win, area: area))
                     }
 
-                    // 3. Bottom translucent Application Dock
+                    if tab.showOverview {
+                        overviewLabels(windowsShown, overview, area: area)
+                            .zIndex(200_000)
+                        VStack {
+                            Button {
+                                withAnimation(Motion.overview) { tab.showOverview = false }
+                            } label: {
+                                Text(windowsShown.isEmpty ? "No open windows · Done" : "Done")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14).padding(.vertical, 6)
+                                    .background(.black.opacity(0.45), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .keyboardShortcut(.escape, modifiers: [])
+                            .accessibilityIdentifier("overview.done")
+                            .padding(.top, 10)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity)
+                        .zIndex(200_001)
+                    }
+
                     VStack {
                         Spacer()
-                        HStack(spacing: 14) {
+                        HStack(alignment: .bottom, spacing: 14) {
                             DesktopDockView(tab: tab, canvasSize: size)
                             Spacer(minLength: 0)
                             FollowActivityStrip(tab: tab, capacity: size.width >= 1060 ? 3 : 1)
@@ -366,13 +391,24 @@ struct VirtualDesktopView: View {
                         .padding(.horizontal, 12)
                         .padding(.bottom, 10)
                     }
-                    .zIndex(9_000)
+                    .zIndex(300_000)
                 }
 
-                // 4. Animated Virtual Mouse Pointer (never blocks real user touches)
-                if tab.controlMode == .agent && tab.mouse.isVisible {
+                if tab.showTimeline {
+                    HStack {
+                        Spacer()
+                        ActivityTimelinePanel(tab: tab)
+                            .frame(width: min(360, size.width * 0.42))
+                            .padding(.top, 8).padding(.trailing, 8).padding(.bottom, Self.dockReserve)
+                    }
+                    .zIndex(400_000)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+
+                // The agent's pointer (never blocks real touches).
+                if tab.controlMode == .agent && tab.mouse.isVisible && !tab.showOverview {
                     VirtualMouseOverlay(mouse: tab.mouse, canvasSize: area)
-                        .zIndex(10_000)
+                        .zIndex(500_000)
                         .allowsHitTesting(false)
                 }
             }
@@ -394,6 +430,41 @@ struct VirtualDesktopView: View {
         .clipped()
     }
 
+    /// Windows open from, and minimize into, their dock icon.
+    private func dockTransition(for win: DesktopWindowState, area: CGSize) -> AnyTransition {
+        guard !reduceMotion, let dock = tab.dockIconCenters[win.id], win.normalizedRect.width > 0, win.normalizedRect.height > 0 else {
+            return .opacity
+        }
+        let r = win.normalizedRect
+        let anchor = UnitPoint(x: (dock.x - r.minX) / r.width, y: (dock.y - r.minY) / r.height)
+        return .asymmetric(
+            insertion: .scale(scale: 0.18, anchor: anchor).combined(with: .opacity),
+            removal: .scale(scale: 0.06, anchor: anchor).combined(with: .opacity)
+        )
+    }
+
+    /// Mission Control: the app name under each scaled window.
+    private func overviewLabels(_ wins: [DesktopWindowState], _ frames: [DesktopAppKind: CGRect], area: CGSize) -> some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(wins) { win in
+                if let f = frames[win.id] {
+                    HStack(spacing: 6) {
+                        AppGlyph(kind: win.id, size: 18)
+                        Text(win.id.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white)
+                        if win.pinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(.white.opacity(0.8)) }
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(.black.opacity(0.42), in: Capsule())
+                    .fixedSize()
+                    .position(x: f.midX * area.width, y: f.maxY * area.height + 18)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .frame(width: area.width, height: area.height, alignment: .topLeading)
+        .transition(.opacity)
+    }
+
     private func seedTabHistoryIfNeeded() async {
         guard tab.engine.history.isEmpty else { return }
         if let timeline = try? await app.client.get("/api/agents/\(tab.sessionId.pathSegment)/timeline", ["limit": "120"], as: [TimelineEvent].self) {
@@ -403,7 +474,44 @@ struct VirtualDesktopView: View {
     }
 }
 
-// MARK: - Movable & Resizable Window Chrome
+/// A small coloured label (Live, Replay, scene).
+struct MiniBadge: View {
+    let text: String
+    let color: Color
+    var body: some View {
+        Text(text.uppercased())
+            .font(.system(size: 9, weight: .bold))
+            .tracking(0.4)
+            .foregroundStyle(color)
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+}
+
+/// An app's icon: a continuous squircle in the app's colours.
+struct AppGlyph: View {
+    let kind: DesktopAppKind
+    var size: CGFloat = 40
+    var body: some View {
+        let (a, b) = kind.accentColors
+        RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+            .fill(LinearGradient(colors: [a, b], startPoint: .top, endPoint: .bottom))
+            .overlay {
+                RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.32), .white.opacity(0.04)], startPoint: .top, endPoint: .bottom), lineWidth: max(0.5, size / 60))
+            }
+            .overlay {
+                Image(systemName: kind.icon)
+                    .font(.system(size: size * 0.46, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.18), radius: size / 40, y: size / 80)
+            }
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Window Chrome
 
 private struct DesktopWindowChrome<Content: View>: View {
     let window: DesktopWindowState
@@ -411,6 +519,8 @@ private struct DesktopWindowChrome<Content: View>: View {
     /// The window area above the dock, in points.
     let area: CGSize
     let isFocused: Bool
+    /// Where Mission Control draws this window (normalized), when it is showing.
+    var overviewRect: CGRect? = nil
     @ViewBuilder let content: () -> Content
 
     typealias Edges = WindowEdges
@@ -421,6 +531,7 @@ private struct DesktopWindowChrome<Content: View>: View {
     @GestureState private var dragDelta: CGSize = .zero
     @GestureState private var resize: (edges: Edges, delta: CGSize)? = nil
     @State private var lastZone: WindowLayout.SnapZone? = nil
+    @State private var hovering = false
 
     /// The tab's stable desktop size (not the live one, which shrinks while
     /// the on-screen keyboard is up), so a clamp never fights the keyboard.
@@ -449,8 +560,18 @@ private struct DesktopWindowChrome<Content: View>: View {
         return CGRect(x: r.minX * area.width, y: r.minY * area.height, width: r.width * area.width, height: r.height * area.height)
     }
 
+    /// The agent is working in this window right now.
+    private var agentHere: Bool {
+        tab.controlMode == .agent && tab.engine.currentAction.map { DesktopAppKind(rawValue: ActivityDirector.app(for: $0).rawValue) == window.id } == true
+    }
+
+    private var dragging: Bool { dragDelta != .zero || resize != nil }
+
     var body: some View {
         let rect = frameRect
+        let radius: CGFloat = window.isMaximized ? 10 : 13
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let accent = tab.engine.currentAction?.surface.activityColor ?? Theme.lineStrong
         VStack(spacing: 0) {
             titleBar
             content()
@@ -460,88 +581,124 @@ private struct DesktopWindowChrome<Content: View>: View {
                     // Click-to-focus like macOS: only a background window catches the
                     // first tap. The focused window's content gets every touch directly
                     // (terminal, web pages and editors keep their own gestures).
-                    if !isFocused {
+                    if !isFocused && overviewRect == nil {
                         Color.clear
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                withAnimation(.snappy(duration: 0.18)) { tab.focusWindow(window.id, userInitiated: false) }
+                                withAnimation(Motion.quick) { tab.focusWindow(window.id, userInitiated: false) }
                             }
                     }
                 }
+                .allowsHitTesting(overviewRect == nil)
         }
         .frame(width: rect.width, height: rect.height)
         .background(Theme.bg)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(shape)
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isFocused && tab.controlMode == .agent
-                        ? (tab.engine.currentAction?.surface.activityColor ?? Theme.lineStrong).opacity(0.72)
-                        : (isFocused ? Theme.lineStrong : Theme.line), lineWidth: isFocused ? 1.5 : 1)
+            shape
+                .strokeBorder(agentHere && isFocused ? accent.opacity(0.7) : (isFocused ? Theme.lineStrong : Theme.line),
+                              lineWidth: agentHere && isFocused ? 1.5 : 0.75)
                 .allowsHitTesting(false)
         }
-        .shadow(color: Color.black.opacity(isFocused ? 0.26 : 0.10), radius: isFocused ? 22 : 8, y: isFocused ? 10 : 4)
-        .overlay { resizeHandles(size: rect.size) }
-        .position(x: rect.midX, y: rect.midY)
+        // Two shadows: a tight contact shadow and a soft ambient one, deeper
+        // for the focused and the dragged window.
+        .shadow(color: Theme.shadow.opacity(isFocused ? 0.55 : 0.35), radius: 1.5, y: 1)
+        .shadow(color: Theme.shadow.opacity(dragging ? 1 : (isFocused ? 0.85 : 0.4)),
+                radius: dragging ? 34 : (isFocused ? 24 : 10), y: dragging ? 18 : (isFocused ? 12 : 5))
+        .overlay { if overviewRect == nil { resizeHandles(size: rect.size) } }
+        .overlay {
+            if overviewRect != nil {
+                shape.fill(Color.white.opacity(0.001))
+                    .overlay { if hovering { shape.strokeBorder(Theme.accent, lineWidth: 3) } }
+                    .onHover { hovering = $0 }
+                    .onTapGesture {
+                        withAnimation(Motion.overview) {
+                            tab.showOverview = false
+                            tab.focusWindow(window.id, userInitiated: true)
+                        }
+                    }
+                    .accessibilityElement()
+                    .accessibilityLabel("Show \(window.id.title)")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityIdentifier("overview.\(window.id.rawValue)")
+            }
+        }
+        .scaleEffect(overviewScale(rect), anchor: .center)
+        .position(overviewCenter ?? CGPoint(x: rect.midX, y: rect.midY))
+    }
+
+    private func overviewScale(_ rect: CGRect) -> CGFloat {
+        guard let o = overviewRect, rect.width > 0 else { return 1 }
+        return o.width * area.width / rect.width
+    }
+
+    private var overviewCenter: CGPoint? {
+        overviewRect.map { CGPoint(x: $0.midX * area.width, y: $0.midY * area.height) }
     }
 
     private var titleBar: some View {
         HStack(spacing: 8) {
-            // macOS-style window controls (larger hit targets than they look).
-            HStack(spacing: 2) {
+            HStack(spacing: 0) {
                 windowButton(color: Color(red: 1.0, green: 0.37, blue: 0.34), icon: "xmark", label: "Close") {
-                    withAnimation(.snappy(duration: 0.2)) { tab.closeApp(window.id, userInitiated: true) }
+                    withAnimation(Motion.window) { tab.closeApp(window.id, userInitiated: true) }
                 }
                 windowButton(color: Color(red: 1.0, green: 0.74, blue: 0.18), icon: "minus", label: "Minimize") {
-                    withAnimation(.snappy(duration: 0.24)) { tab.minimizeApp(window.id, userInitiated: true) }
+                    withAnimation(Motion.window) { tab.minimizeApp(window.id, userInitiated: true) }
                 }
                 windowButton(color: Color(red: 0.16, green: 0.79, blue: 0.26), icon: window.isMaximized ? "arrow.down.right.and.arrow.up.left" : "plus", label: window.isMaximized ? "Restore" : "Maximize") {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.toggleMaximize(window.id, userInitiated: false) }
+                    withAnimation(Motion.snap) { tab.toggleMaximize(window.id, userInitiated: false) }
                 }
             }
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 5) {
-                Image(systemName: window.id.icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isFocused ? Theme.textDim : Theme.textFaint)
+            HStack(spacing: 6) {
+                AppGlyph(kind: window.id, size: 15)
+                    .opacity(isFocused ? 1 : 0.6)
                 Text(window.id.title)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(isFocused ? Theme.text : Theme.textDim)
                     .lineLimit(1)
                     .accessibilityIdentifier("window.\(window.id.rawValue).title")
+                if agentHere {
+                    Circle().fill(tab.engine.currentAction?.surface.activityColor ?? Theme.green)
+                        .frame(width: 6, height: 6)
+                        .help("The agent is working here")
+                        .accessibilityLabel("Agent working here")
+                }
             }
             .layoutPriority(-1)
 
             Spacer(minLength: 4)
 
-            Menu {
-                Button { withAnimation(.snappy(duration: 0.24)) { tab.toggleFullscreen(window.id, userInitiated: false) } } label: {
-                    Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right")
-                }
-                Divider()
-                Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.snap(window.id, to: .left) } } label: { Label("Left Half", systemImage: "rectangle.lefthalf.filled") }
-                Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.snap(window.id, to: .right) } } label: { Label("Right Half", systemImage: "rectangle.righthalf.filled") }
-                Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.arrangeWindows() } } label: { Label("Arrange All Windows", systemImage: "rectangle.3.group") }
+            Button {
+                withAnimation(Motion.quick) { tab.togglePin(window.id) }
             } label: {
-                Image(systemName: "rectangle.split.2x1")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Theme.textFaint)
-                    .frame(width: 30, height: 30)
+                Image(systemName: window.pinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(window.pinned ? Theme.accent : Theme.textFaint)
+                    .rotationEffect(.degrees(window.pinned ? 0 : 35))
+                    .frame(width: 26, height: 30)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel("Window layout")
+            .buttonStyle(.plain)
+            .help(window.pinned ? "Unpin: the agent may cover this window" : "Pin: keep this window visible while following")
+            .accessibilityLabel(window.pinned ? "Unpin \(window.id.title)" : "Pin \(window.id.title)")
+            .accessibilityIdentifier("window.\(window.id.rawValue).pin")
+
+            layoutMenu
         }
         .padding(.leading, 6)
         .padding(.trailing, 2)
-        .frame(height: 32)
+        .frame(height: 34)
         .background(isFocused ? Theme.surface : Theme.raised)
-        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 0.75) }
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 0.5) }
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 3, coordinateSpace: .named("desktopCanvas"))
                 .updating($dragDelta) { value, state, _ in state = value.translation }
                 .onChanged { value in
+                    if !tab.isManipulatingWindow { tab.isManipulatingWindow = true }
                     if !isFocused { tab.focusWindow(window.id, userInitiated: false) }
                     let zone = WindowLayout.snapZone(pointer: pointer(value.location), metrics)
                     if zone != lastZone {
@@ -552,10 +709,11 @@ private struct DesktopWindowChrome<Content: View>: View {
                     }
                 }
                 .onEnded { value in
+                    tab.isManipulatingWindow = false
                     let zone = WindowLayout.snapZone(pointer: pointer(value.location), metrics)
                     lastZone = nil
                     if let zone {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { tab.snap(window.id, to: zone) }
+                        withAnimation(Motion.snap) { tab.snap(window.id, to: zone) }
                     } else {
                         tab.snapPreview = nil
                         commit(move: value.translation)
@@ -563,10 +721,46 @@ private struct DesktopWindowChrome<Content: View>: View {
                 }
         )
         .onTapGesture(count: 2) {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+            withAnimation(Motion.snap) {
                 tab.toggleMaximize(window.id, userInitiated: false)
             }
         }
+        .allowsHitTesting(overviewRect == nil)
+    }
+
+    private var layoutMenu: some View {
+        Menu {
+            Button { withAnimation(Motion.snap) { tab.toggleFullscreen(window.id, userInitiated: false) } } label: {
+                Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            Section("Halves") {
+                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .left) } } label: { Label("Left Half", systemImage: "rectangle.lefthalf.filled") }
+                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .right) } } label: { Label("Right Half", systemImage: "rectangle.righthalf.filled") }
+            }
+            Section("Thirds") {
+                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .left) } } label: { Label("Left Third", systemImage: "rectangle.leadingthird.inset.filled") }
+                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .center) } } label: { Label("Center Third", systemImage: "rectangle.center.inset.filled") }
+                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .right) } } label: { Label("Right Third", systemImage: "rectangle.trailingthird.inset.filled") }
+                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .leftTwo) } } label: { Label("Left Two Thirds", systemImage: "rectangle.split.3x1") }
+                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .rightTwo) } } label: { Label("Right Two Thirds", systemImage: "rectangle.split.3x1") }
+            }
+            Section("Quarters") {
+                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .topLeft) } } label: { Label("Top Left", systemImage: "rectangle.inset.topleft.filled") }
+                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .topRight) } } label: { Label("Top Right", systemImage: "rectangle.inset.topright.filled") }
+                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .bottomLeft) } } label: { Label("Bottom Left", systemImage: "rectangle.inset.bottomleft.filled") }
+                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .bottomRight) } } label: { Label("Bottom Right", systemImage: "rectangle.inset.bottomright.filled") }
+            }
+            Divider()
+            Button { withAnimation(Motion.snap) { tab.arrangeWindows() } } label: { Label("Arrange All Windows", systemImage: "rectangle.3.group") }
+        } label: {
+            Image(systemName: "rectangle.split.2x1")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.textFaint)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Window layout")
+        .accessibilityIdentifier("window.\(window.id.rawValue).layout")
     }
 
     /// A point in the desktop canvas, normalized to the window area.
@@ -574,6 +768,9 @@ private struct DesktopWindowChrome<Content: View>: View {
         CGPoint(x: p.x / max(area.width, 1), y: p.y / max(area.height, 1))
     }
 
+    /// Ends a move where the finger left it (the gesture offset and the model
+    /// change land in the same frame, so nothing jumps), then the magnet and
+    /// on-screen clamp apply.
     private func commit(move: CGSize) {
         let w = max(area.width, 1), h = max(area.height, 1)
         var r = window.normalizedRect
@@ -585,7 +782,8 @@ private struct DesktopWindowChrome<Content: View>: View {
     private func windowButton(color: Color, icon: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Circle()
-                .fill(isFocused ? color : Theme.textFaint.opacity(0.35))
+                .fill(isFocused ? color : Theme.textFaint.opacity(0.3))
+                .overlay(Circle().strokeBorder(.black.opacity(0.12), lineWidth: 0.5))
                 .frame(width: 12, height: 12)
                 .overlay {
                     Image(systemName: icon)
@@ -593,7 +791,7 @@ private struct DesktopWindowChrome<Content: View>: View {
                         .foregroundStyle(Color.black.opacity(0.55))
                         .opacity(isFocused ? 0.8 : 0)
                 }
-                .frame(width: 24, height: 30)
+                .frame(width: 22, height: 30)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -605,18 +803,18 @@ private struct DesktopWindowChrome<Content: View>: View {
     /// bottom corners (a visible grip in the bottom-right corner).
     private func resizeHandles(size: CGSize) -> some View {
         ZStack {
-            grip([.leading]).frame(width: 10, height: max(size.height - 60, 0)).position(x: 3, y: size.height / 2 + 14)
-            grip([.trailing]).frame(width: 10, height: max(size.height - 60, 0)).position(x: size.width - 3, y: size.height / 2 + 14)
-            grip([.bottom]).frame(width: max(size.width - 60, 0), height: 10).position(x: size.width / 2, y: size.height - 3)
-            grip([.bottom, .leading]).frame(width: 26, height: 26).position(x: 9, y: size.height - 9)
+            grip([.leading]).frame(width: 12, height: max(size.height - 64, 0)).position(x: 3, y: size.height / 2 + 16)
+            grip([.trailing]).frame(width: 12, height: max(size.height - 64, 0)).position(x: size.width - 3, y: size.height / 2 + 16)
+            grip([.bottom]).frame(width: max(size.width - 64, 0), height: 12).position(x: size.width / 2, y: size.height - 3)
+            grip([.bottom, .leading]).frame(width: 28, height: 28).position(x: 9, y: size.height - 9)
             grip([.bottom, .trailing])
                 .overlay {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(Theme.textFaint.opacity(0.55))
+                        .foregroundStyle(Theme.textFaint.opacity(0.5))
                         .allowsHitTesting(false)
                 }
-                .frame(width: 26, height: 26).position(x: size.width - 9, y: size.height - 9)
+                .frame(width: 28, height: 28).position(x: size.width - 9, y: size.height - 9)
                 .accessibilityIdentifier("window.\(window.id.rawValue).resize")
         }
     }
@@ -627,8 +825,12 @@ private struct DesktopWindowChrome<Content: View>: View {
             .gesture(
                 DragGesture(minimumDistance: 2, coordinateSpace: .named("desktopCanvas"))
                     .updating($resize) { value, state, _ in state = (edges, value.translation) }
-                    .onChanged { _ in if !isFocused { tab.focusWindow(window.id, userInitiated: false) } }
+                    .onChanged { _ in
+                        if !tab.isManipulatingWindow { tab.isManipulatingWindow = true }
+                        if !isFocused { tab.focusWindow(window.id, userInitiated: false) }
+                    }
                     .onEnded { value in
+                        tab.isManipulatingWindow = false
                         let w = max(area.width, 1), h = max(area.height, 1)
                         var r = window.normalizedRect
                         let dx = value.translation.width / w, dy = value.translation.height / h
@@ -650,36 +852,58 @@ private struct WindowEdges: OptionSet, Hashable {
     static let leading = WindowEdges(rawValue: 1), trailing = WindowEdges(rawValue: 2), bottom = WindowEdges(rawValue: 4)
 }
 
-
-// MARK: - Translucent Application Dock
+// MARK: - Dock
 
 private struct DesktopDockView: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let tab: AgentDesktopTab
     let canvasSize: CGSize
     var compact: Bool = false
 
+    /// Pointer x inside the dock while hovering (trackpad / mouse), for magnification.
+    @State private var hoverX: CGFloat? = nil
+
     private var agent: Agent? { app.agent(tab.sessionId) }
+    private var iconSize: CGFloat { compact ? 34 : 42 }
+    private var spacing: CGFloat { compact ? 6 : 10 }
+    private var pad: CGFloat { compact ? 8 : 12 }
 
     var body: some View {
-        HStack(spacing: compact ? 2 : 5) {
-            ForEach(DesktopAppKind.allCases) { kind in
-                dockIcon(kind)
+        HStack(alignment: .bottom, spacing: spacing) {
+            ForEach(Array(DesktopAppKind.allCases.enumerated()), id: \.element) { index, kind in
+                dockIcon(kind, index: index)
             }
         }
-        .padding(.horizontal, compact ? 4 : 8)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(.horizontal, pad)
+        .padding(.top, 8)
+        .padding(.bottom, 5)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: compact ? 18 : 22, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(Color.white.opacity(0.22), lineWidth: 1)
+            RoundedRectangle(cornerRadius: compact ? 18 : 22, style: .continuous)
+                .strokeBorder(LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.08)], startPoint: .top, endPoint: .bottom), lineWidth: 0.75)
         }
-        .shadow(color: Color.black.opacity(0.08), radius: 5, y: 2)
+        .shadow(color: Theme.shadow.opacity(0.6), radius: 16, y: 6)
+        .onContinuousHover(coordinateSpace: .local) { phase in
+            switch phase {
+            case .active(let p): withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.8)) { hoverX = p.x }
+            case .ended: withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { hoverX = nil }
+            }
+        }
     }
 
-    private func dockIcon(_ kind: DesktopAppKind) -> some View {
+    /// Mouse and trackpad users get the familiar magnification; touch doesn't hover.
+    private func magnification(index: Int) -> CGFloat {
+        guard let hoverX, !compact, !reduceMotion else { return 1 }
+        let center = pad + CGFloat(index) * (iconSize + spacing) + iconSize / 2
+        let d = abs(hoverX - center)
+        return 1 + 0.32 * max(0, 1 - d / (iconSize * 2.1))
+    }
+
+    private func dockIcon(_ kind: DesktopAppKind, index: Int) -> some View {
         let isOpen = tab.windows[kind]?.isOpen == true
         let isFocused = tab.focusedApp == kind && tab.windows[kind]?.isMinimized == false
+        let agentHere = tab.controlMode == .agent && tab.engine.currentAction.map { DesktopAppKind(rawValue: ActivityDirector.app(for: $0).rawValue) == kind } == true
         let badgeCount: Int = {
             switch kind {
             case .chat: return agent?.approval != nil ? 1 : 0
@@ -688,51 +912,49 @@ private struct DesktopDockView: View {
             default: return 0
             }
         }()
+        let scale = magnification(index: index)
 
         return Button {
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                tab.openApp(kind, userInitiated: true)
+            withAnimation(Motion.window) {
+                if isFocused && isOpen { tab.minimizeApp(kind, userInitiated: true) } else { tab.openApp(kind, userInitiated: true) }
             }
         } label: {
             VStack(spacing: 4) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: kind.icon)
-                        .font(.system(size: compact ? 16 : 18, weight: .medium))
-                        .foregroundStyle(isFocused ? Theme.accent : Theme.textDim)
-                        .frame(width: compact ? 36 : 42, height: compact ? 32 : 36)
-                        .background(isFocused ? Theme.accent.opacity(0.12) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6))
-
-                    if badgeCount > 0 {
-                        Text("\(badgeCount)")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(kind == .chat ? Theme.yellow : Theme.accent, in: Capsule())
-                            .offset(x: 6, y: -5)
-                    }
-                }
-                .background {
-                    GeometryReader { iconGeo in
-                        Color.clear.onAppear {
-                            recordDockCenter(kind: kind, frame: iconGeo.frame(in: .named("desktopCanvas")))
-                        }
-                        .onChange(of: canvasSize) { _, _ in
-                            recordDockCenter(kind: kind, frame: iconGeo.frame(in: .named("desktopCanvas")))
+                AppGlyph(kind: kind, size: iconSize)
+                    .overlay(alignment: .topTrailing) {
+                        if badgeCount > 0 {
+                            Text("\(badgeCount)")
+                                .font(.system(size: 10, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .background(kind == .chat ? Theme.yellow : Color.red.opacity(0.9), in: Capsule())
+                                .overlay(Capsule().strokeBorder(.white.opacity(0.6), lineWidth: 1))
+                                .offset(x: 6, y: -6)
                         }
                     }
-                }
+                    .scaleEffect(scale, anchor: .bottom)
+                    .background {
+                        GeometryReader { iconGeo in
+                            Color.clear.onAppear {
+                                recordDockCenter(kind: kind, frame: iconGeo.frame(in: .named("desktopCanvas")))
+                            }
+                            .onChange(of: canvasSize) { _, _ in
+                                recordDockCenter(kind: kind, frame: iconGeo.frame(in: .named("desktopCanvas")))
+                            }
+                        }
+                    }
 
-                // Open-app indicator dot
+                // Running indicator; it glows while the agent works in that app.
                 Circle()
-                    .fill(isOpen ? (isFocused ? Theme.accent : Theme.text.opacity(0.65)) : Color.clear)
-                    .frame(width: 4.5, height: 4.5)
+                    .fill(isOpen ? (agentHere ? Theme.green : Theme.text.opacity(0.55)) : Color.clear)
+                    .frame(width: 4, height: 4)
+                    .shadow(color: agentHere ? Theme.green : .clear, radius: 3)
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .hoverEffect(.lift)
+        .buttonStyle(DockPressStyle())
         .help(kind.title)
         .accessibilityLabel(Text(kind.title))
         .accessibilityIdentifier("dock.\(kind.rawValue)")
@@ -748,23 +970,31 @@ private struct DesktopDockView: View {
     }
 }
 
-// MARK: - Animated Virtual Mouse Pointer Overlay
+/// Dock icons dip slightly under a finger, like a physical key.
+private struct DockPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1, anchor: .bottom)
+            .brightness(configuration.isPressed ? -0.06 : 0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}
 
+// MARK: - Agent Pointer
+
+/// The agent's pointer: it travels along a gentle arc with natural
+/// acceleration, changes shape for text, links and dragging, and clicks
+/// with a ripple. Purely a viewing aid; it never touches the machine.
 private struct VirtualMouseOverlay: View {
     let mouse: VirtualMouseState
     let canvasSize: CGSize
 
+    @State private var progress: Double = 1
     @State private var rippleScale: CGFloat = 0.3
     @State private var rippleOpacity: Double = 0.0
 
     var body: some View {
-        let pt = CGPoint(
-            x: mouse.position.x * canvasSize.width,
-            y: mouse.position.y * canvasSize.height
-        )
-
         ZStack(alignment: .topLeading) {
-            // Subtle click ripple
             Circle()
                 .stroke(Theme.accent, lineWidth: 2.2)
                 .frame(width: 34, height: 34)
@@ -772,35 +1002,30 @@ private struct VirtualMouseOverlay: View {
                 .opacity(rippleOpacity)
                 .offset(x: -17, y: -17)
 
-            // Crisp pointer arrow
-            CursorPointerShape()
-                .fill(Color.black)
-                .overlay {
-                    CursorPointerShape()
-                        .stroke(Color.white, lineWidth: 1.8)
-                }
-                .frame(width: 19, height: 24)
-                .scaleEffect(mouse.isClicking ? 0.86 : 1.0)
-                .shadow(color: Color.black.opacity(0.42), radius: 5, x: 1, y: 3)
+            pointerGlyph
+                .scaleEffect(mouse.isClicking ? 0.84 : 1.0, anchor: .topLeading)
+                .shadow(color: Color.black.opacity(0.38), radius: 4, x: 1, y: 2.5)
+                .animation(.spring(response: 0.16, dampingFraction: 0.6), value: mouse.isClicking)
 
-            // Floating agent action pill
             if let tag = mouse.statusTag, !tag.isEmpty {
-                Label(tag, systemImage: "cursorarrow.motionlines")
-                    .fixedSize(horizontal: true, vertical: true)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(Theme.onAccent)
+                Text(tag)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.text)
                     .lineLimit(1)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(Theme.accent.opacity(0.92), in: Capsule())
-                    .shadow(color: Color.black.opacity(0.25), radius: 6, y: 2)
-                    .offset(x: 18, y: 18)
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.lineStrong, lineWidth: 0.5))
+                    .shadow(color: Color.black.opacity(0.18), radius: 6, y: 2)
+                    .fixedSize()
+                    .offset(x: 20, y: 22)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .topLeading)))
             }
         }
         .frame(width: 19, height: 24, alignment: .topLeading)
-        .fixedSize(horizontal: false, vertical: false)
-        .position(x: pt.x + 9.5, y: pt.y + 12)
+        .modifier(CursorTravelEffect(progress: progress, path: mouse.path, fallback: mouse.position, size: canvasSize))
+        .onAppear { startTravel() }
+        .onChange(of: mouse.travel) { _, _ in startTravel() }
         .onChange(of: mouse.clickCount) { _, _ in
             rippleScale = 0.25
             rippleOpacity = 0.85
@@ -809,6 +1034,67 @@ private struct VirtualMouseOverlay: View {
                 rippleOpacity = 0.0
             }
         }
+    }
+
+    @ViewBuilder private var pointerGlyph: some View {
+        switch mouse.style {
+        case .arrow:
+            CursorPointerShape()
+                .fill(Color.black)
+                .overlay { CursorPointerShape().stroke(Color.white, lineWidth: 1.6) }
+                .frame(width: 19, height: 24)
+        case .iBeam:
+            IBeamShape()
+                .stroke(Color.white, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                .overlay { IBeamShape().stroke(Color.black, style: StrokeStyle(lineWidth: 1.8, lineCap: .round)) }
+                .frame(width: 10, height: 22)
+                .offset(x: -5, y: -3)
+        case .pointingHand:
+            Image(systemName: "hand.point.up.left.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(.black, .white)
+                .symbolRenderingMode(.palette)
+                .background(Image(systemName: "hand.point.up.left").font(.system(size: 20)).foregroundStyle(.white))
+                .offset(x: -6, y: -2)
+        case .grab:
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 19))
+                .foregroundStyle(.black)
+                .background(Image(systemName: "hand.raised").font(.system(size: 19)).foregroundStyle(.white))
+                .offset(x: -9, y: -8)
+        }
+    }
+
+    /// Starts the latest travel from its beginning (the path already begins
+    /// where the pointer is drawn), easing in and out like a hand.
+    private func startTravel() {
+        guard mouse.path != nil, mouse.travelDuration > 0 else { progress = 1; return }
+        var reset = Transaction()
+        reset.disablesAnimations = true
+        withTransaction(reset) { progress = 0 }
+        let duration = mouse.travelDuration
+        DispatchQueue.main.async {
+            withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: duration)) { progress = 1 }
+        }
+    }
+}
+
+/// Moves the pointer along its arc; `progress` is animated by SwiftUI, so the
+/// motion is interpolated every frame at the display's refresh rate.
+private struct CursorTravelEffect: ViewModifier, Animatable {
+    var progress: Double
+    let path: CursorPath?
+    let fallback: CGPoint
+    let size: CGSize
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let p = path?.point(at: CGFloat(progress)) ?? fallback
+        return content.position(x: p.x * size.width + 9.5, y: p.y * size.height + 12)
     }
 }
 
@@ -823,6 +1109,20 @@ private struct CursorPointerShape: Shape {
         p.addLine(to: CGPoint(x: rect.minX + 9.5, y: rect.maxY - 10))
         p.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.maxY - 10))
         p.closeSubpath()
+        return p
+    }
+}
+
+/// A text caret: a vertical bar with short serifs.
+private struct IBeamShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let mid = rect.midX
+        p.move(to: CGPoint(x: mid, y: rect.minY + 2)); p.addLine(to: CGPoint(x: mid, y: rect.maxY - 2))
+        p.move(to: CGPoint(x: rect.minX + 1, y: rect.minY + 1)); p.addQuadCurve(to: CGPoint(x: mid, y: rect.minY + 3), control: CGPoint(x: mid - 1, y: rect.minY + 1))
+        p.move(to: CGPoint(x: rect.maxX - 1, y: rect.minY + 1)); p.addQuadCurve(to: CGPoint(x: mid, y: rect.minY + 3), control: CGPoint(x: mid + 1, y: rect.minY + 1))
+        p.move(to: CGPoint(x: rect.minX + 1, y: rect.maxY - 1)); p.addQuadCurve(to: CGPoint(x: mid, y: rect.maxY - 3), control: CGPoint(x: mid - 1, y: rect.maxY - 1))
+        p.move(to: CGPoint(x: rect.maxX - 1, y: rect.maxY - 1)); p.addQuadCurve(to: CGPoint(x: mid, y: rect.maxY - 3), control: CGPoint(x: mid + 1, y: rect.maxY - 1))
         return p
     }
 }

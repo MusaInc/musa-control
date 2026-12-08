@@ -115,14 +115,52 @@ struct DesktopWindowState: Identifiable, Equatable, Codable {
     var isOpen: Bool
     var isMinimized: Bool = false
     var isMaximized: Bool = false
+    /// Pinned windows float above the others and the agent never moves,
+    /// covers or minimizes them. Optional so older saved layouts decode.
+    var isPinned: Bool? = nil
+
+    var pinned: Bool { isPinned == true }
 }
 
+/// The pointer's look: an arrow, a text caret over code and terminals, a
+/// hand over links, a closed hand while dragging a window.
+enum CursorStyle: Equatable { case arrow, iBeam, pointingHand, grab }
+
 struct VirtualMouseState: Equatable {
-    var position: CGPoint = CGPoint(x: 0.50, y: 0.45)  // Normalized 0...1 within desktop canvas
+    var position: CGPoint = CGPoint(x: 0.50, y: 0.45)  // Normalized 0...1 within desktop canvas (travel destination)
     var isVisible: Bool = false
     var isClicking: Bool = false
     var clickCount: Int = 0
     var statusTag: String? = nil
+    /// The current travel (a gentle arc) and how long it takes.
+    var path: CursorPath? = nil
+    var travel: Int = 0
+    var travelDuration: Double = 0
+    var travelStartedAt: Date = .distantPast
+    var style: CursorStyle = .arrow
+
+    /// Where the pointer is drawn now, estimated from the travel's progress,
+    /// so a new travel starts from the pointer and never from where it was headed.
+    func currentPoint(at now: Date = Date()) -> CGPoint {
+        guard let path, travelDuration > 0 else { return position }
+        let t = min(max(now.timeIntervalSince(travelStartedAt) / travelDuration, 0), 1)
+        return path.point(at: CGFloat(Self.ease(t)))
+    }
+
+    /// Accelerate, then settle: the same curve the overlay animates with.
+    static func ease(_ t: Double) -> Double { t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2 }
+}
+
+/// What the Follow Agent control shows.
+enum FollowState: Equatable {
+    /// Following and up to date.
+    case live
+    /// Following, with actions waiting to be played.
+    case catchingUp(Int)
+    /// The desktop is yours; the agent keeps working. `waiting` actions queued.
+    case paused(waiting: Int)
+    /// Replaying recorded actions.
+    case replay
 }
 
 // MARK: - Per-Tab Browser
@@ -243,6 +281,29 @@ final class AgentDesktopTab: Identifiable {
     var controlMode: DesktopControlMode = .agent
     var mouse = VirtualMouseState()
 
+    // MARK: Director
+    @ObservationIgnored private(set) var director = ActivityDirector()
+    /// What the agent is doing, e.g. "Debugging · Editing api.ts".
+    var directorCaption: String? = nil
+    var scene: ActivityScene = .idle
+    /// The desktop rearranges its windows to suit the agent's work.
+    var autoArrange: Bool = true
+    /// The user moved or resized a window while following: automatic
+    /// arrangement waits until they hand control back (Follow Agent).
+    var layoutHeldByUser = false
+    /// A window drag or resize is in progress: nothing moves windows.
+    var isManipulatingWindow = false
+    /// Mission Control-style overview of every open window.
+    var showOverview = false
+    /// The activity timeline panel.
+    var showTimeline = false
+
+    var followState: FollowState {
+        if engine.isReplaying { return .replay }
+        if controlMode == .manual || engine.isPaused { return .paused(waiting: engine.queuedCount) }
+        return engine.queuedCount > 0 ? .catchingUp(engine.queuedCount) : .live
+    }
+
     /// Tracks the file path most recently edited by the agent (used to warn
     /// clearly if the user manually edits the same file concurrently).
     var agentActiveFilePath: String? = nil
@@ -301,12 +362,25 @@ final class AgentDesktopTab: Identifiable {
         self.engine.onPresent = { [weak self] action in
             self?.choreographAgentAction(action)
         }
+        self.engine.onReplayStep = { [weak self] action in
+            self?.showReplayStep(action)
+        }
     }
 
+    /// Visible windows back to front; pinned windows float above the rest.
     var openWindowsSorted: [DesktopWindowState] {
         windows.values
             .filter { $0.isOpen && !$0.isMinimized }
-            .sorted { $0.zIndex < $1.zIndex }
+            .sorted { ($0.pinned ? 1 : 0, $0.zIndex) < ($1.pinned ? 1 : 0, $1.zIndex) }
+    }
+
+    /// Stacking order used for drawing (pinned windows above all others).
+    func layer(of win: DesktopWindowState) -> Double { win.zIndex + (win.pinned ? 100_000 : 0) }
+
+    func togglePin(_ kind: DesktopAppKind) {
+        guard var win = windows[kind] else { return }
+        win.isPinned = win.pinned ? nil : true
+        windows[kind] = win
     }
 
     var openApps: Set<DesktopAppKind> {
@@ -353,6 +427,7 @@ final class AgentDesktopTab: Identifiable {
 
     func closeApp(_ kind: DesktopAppKind, userInitiated: Bool) {
         if userInitiated { takeManualControl() }
+        director.arrangementBroken()
         windows[kind]?.isOpen = false
         windows[kind]?.isMinimized = false
         windows[kind]?.isMaximized = false
@@ -387,6 +462,7 @@ final class AgentDesktopTab: Identifiable {
         }
         windows[kind] = win
         focusedApp = kind
+        holdLayout()
     }
 
     func toggleFullscreen(_ kind: DesktopAppKind, userInitiated: Bool) {
@@ -424,6 +500,13 @@ final class AgentDesktopTab: Identifiable {
         win.isMaximized = false
         win.savedRectBeforeMaximize = nil
         windows[kind] = win
+        if userInitiated { holdLayout() }
+    }
+
+    /// The user arranged something by hand: stop rearranging until Follow Agent.
+    func holdLayout() {
+        layoutHeldByUser = true
+        director.arrangementBroken()
     }
 
     /// Snaps a window to half, quarter or full desktop.
@@ -438,12 +521,27 @@ final class AgentDesktopTab: Identifiable {
         windows[kind] = win
         focusedApp = kind
         snapPreview = nil
+        holdLayout()
+    }
+
+    /// Thirds layouts from the window menu.
+    func snapThird(_ kind: DesktopAppKind, to third: WindowLayout.Third) {
+        guard var win = windows[kind] else { return }
+        topZ += 1
+        win.normalizedRect = WindowLayout.rect(for: third, metrics)
+        win.isMaximized = false
+        win.isMinimized = false
+        win.zIndex = topZ
+        windows[kind] = win
+        focusedApp = kind
+        holdLayout()
     }
 
     /// Tiles every visible window so none overlap: the chat keeps a column on
     /// the left, the other apps share the rest (focused app first).
     func arrangeWindows() {
         fullscreenApp = nil
+        holdLayout()
         var visible = windows.values.filter { $0.isOpen && !$0.isMinimized }.sorted { $0.zIndex > $1.zIndex }.map(\.id)
         guard !visible.isEmpty else { return }
         let hasChat = visible.contains(.chat)
@@ -478,6 +576,7 @@ final class AgentDesktopTab: Identifiable {
 
     func takeManualControl() {
         guard controlMode != .manual else { return }
+        mouse.style = .arrow
         controlMode = .manual
         engine.pauseFollowing()
         mouseTask?.cancel()
@@ -487,6 +586,8 @@ final class AgentDesktopTab: Identifiable {
 
     func returnToAgentControl() {
         controlMode = .agent
+        layoutHeldByUser = false
+        showOverview = false
         codeMode = "live"
         photosMode = "live"
         terminalMode = "stream"
@@ -505,6 +606,9 @@ final class AgentDesktopTab: Identifiable {
         engine.ingest(ev, projects: projects, agentName: agentName)
     }
 
+    /// Presents one action on the desktop: the director decides whether its
+    /// app comes forward and whether the windows rearrange for the new kind of
+    /// work; the pointer then travels there along a natural arc.
     func choreographAgentAction(_ action: LiveAction) {
         guard controlMode == .agent else { return }
         switch action.payload {
@@ -515,48 +619,117 @@ final class AgentDesktopTab: Identifiable {
         default:
             break
         }
-        let target: DesktopAppKind
-        if case .runCommand(_, _, _, _, true, _, _, _, _) = action.payload { target = .terminal }
-        else { target = DesktopAppKind.forSurface(action.surface) }
+        let cue = director.direct(action, now: Date().timeIntervalSinceReferenceDate)
+        scene = cue.scene
+        directorCaption = cue.caption
+        let target = DesktopAppKind(rawValue: cue.app.rawValue) ?? DesktopAppKind.forSurface(action.surface)
         if let pinned = engine.pinnedSurface, DesktopAppKind.forSurface(pinned) != target { return }
         mouseTask?.cancel()
         mouse.isClicking = false
-        let changed = focusedApp != target || windows[target]?.isMinimized != false
         let animated = isVisible && !engine.reduceMotion && engine.effectiveSpeedMultiplier < 50
-        if changed {
-            withAnimation(animated ? .easeOut(duration: 0.18) : nil) {
-                openApp(target, userInitiated: false)
+        let opening = windows[target]?.isOpen != true || windows[target]?.isMinimized != false
+        let changed = cue.bringForward && (focusedApp != target || opening)
+        let arranging = cue.arrangement != nil && canAutoArrange
+        if changed || arranging || opening {
+            withAnimation(animated ? .spring(response: 0.42, dampingFraction: 0.86) : nil) {
+                if changed || opening { openApp(target, userInitiated: false) }
+                if arranging, let arrangement = cue.arrangement { applyArrangement(arrangement) }
             }
         }
         // This is a local focus guide, not remote pointer telemetry. Remote
         // desktops already carry their own cursor in the observed stream.
-        mouse.isVisible = animated && target != .remoteDesktop
+        mouse.isVisible = animated && target != .remoteDesktop && fullscreenApp == nil
         guard mouse.isVisible, let rect = windows[target]?.normalizedRect else { return }
         let dest = targetPoint(inside: rect, for: action)
-        let distance = hypot(dest.x - mouse.position.x, dest.y - mouse.position.y)
-        let duration = min(0.38, max(0.12, distance * 0.6)) / engine.effectiveSpeedMultiplier
-        mouse.statusTag = action.title
-        withAnimation(.timingCurve(0.22, 0.72, 0.22, 1, duration: duration)) { mouse.position = dest }
+        travelPointer(to: dest, style: cursorStyle(for: action), label: action.title, click: changed || arranging)
+    }
+
+    /// Automatic arrangement only when following, allowed, not held by the
+    /// user, and nothing is being dragged.
+    var canAutoArrange: Bool {
+        controlMode == .agent && autoArrange && !layoutHeldByUser && !isManipulatingWindow && fullscreenApp == nil && !showOverview
+    }
+
+    /// Lays out the arrangement's apps; pinned windows stay where the user put them.
+    func applyArrangement(_ arrangement: StageArrangement) {
+        let chatOpen = windows[.chat].map { $0.isOpen && !$0.isMinimized && !$0.pinned } ?? false
+        let rects = WindowLayout.stage(arrangement, chatColumn: chatOpen, metrics)
+        for (app, r) in rects {
+            guard let kind = DesktopAppKind(rawValue: app.rawValue), windows[kind]?.pinned != true else { continue }
+            if windows[kind]?.isOpen != true || windows[kind]?.isMinimized == true {
+                if app == .chat { continue }
+                openApp(kind, userInitiated: false)
+            }
+            windows[kind]?.normalizedRect = r
+            windows[kind]?.isMaximized = false
+            windows[kind]?.savedRectBeforeMaximize = nil
+        }
+        // The arrangement's apps come to the front, primary last (on top).
+        for app in arrangement.apps.reversed() {
+            if let kind = DesktopAppKind(rawValue: app.rawValue), windows[kind]?.pinned != true {
+                topZ += 1; windows[kind]?.zIndex = topZ
+            }
+        }
+        if let first = arrangement.apps.first.flatMap({ DesktopAppKind(rawValue: $0.rawValue) }) { focusedApp = first }
+    }
+
+    /// Moves the pointer along an arc from wherever it is now.
+    func travelPointer(to dest: CGPoint, style: CursorStyle, label: String?, click: Bool) {
+        let now = Date()
+        let from = mouse.isVisible && mouse.path != nil ? mouse.currentPoint(at: now) : mouse.position
+        let path = CursorPath(from: from, to: dest, aspect: windowArea.width / max(windowArea.height, 1))
+        let duration = path.duration(in: windowArea) / min(engine.effectiveSpeedMultiplier, 4)
+        mouse.path = path
+        mouse.position = dest
+        mouse.travelDuration = duration
+        mouse.travelStartedAt = now
+        mouse.travel &+= 1
+        mouse.statusTag = label
+        mouse.style = .arrow
         mouseTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
-            if changed {
+            mouse.style = style
+            if click {
                 mouse.clickCount &+= 1
                 mouse.isClicking = true
-                try? await Task.sleep(for: .milliseconds(90))
+                try? await Task.sleep(for: .milliseconds(110))
                 guard !Task.isCancelled else { return }
                 mouse.isClicking = false
             }
-            try? await Task.sleep(for: .milliseconds(1150))
+            try? await Task.sleep(for: .milliseconds(1400))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.22)) { mouse.statusTag = nil; mouse.isVisible = false }
+            withAnimation(.easeOut(duration: 0.25)) { mouse.statusTag = nil; mouse.isVisible = false }
         }
+    }
+
+    private func cursorStyle(for action: LiveAction) -> CursorStyle {
+        switch action.payload {
+        case .editFile, .runCommand, .searchCode: return .iBeam
+        case .openWeb, .showBrowser: return .pointingHand
+        default: return .arrow
+        }
+    }
+
+    /// Replay brings each recorded step's app forward without loading pages,
+    /// running anything or moving other windows.
+    private func showReplayStep(_ action: LiveAction) {
+        let kind = DesktopAppKind(rawValue: ActivityDirector.app(for: action).rawValue) ?? DesktopAppKind.forSurface(action.surface)
+        withAnimation(isVisible && !engine.reduceMotion ? .snappy(duration: 0.22) : nil) {
+            focusWindow(kind, userInitiated: false)
+        }
+    }
+
+    /// Replays from a history index; the desktop is yours meanwhile.
+    func replay(from index: Int) {
+        takeManualControl()
+        engine.startReplay(from: index)
     }
 
     /// Changes whenever something worth saving about this desktop changes.
     var persistSignature: String {
         let wins = windows.values.sorted { $0.id.rawValue < $1.id.rawValue }.map {
-            "\($0.id.rawValue):\($0.isOpen ? 1 : 0)\($0.isMinimized ? 1 : 0)\($0.isMaximized ? 1 : 0):\(Int($0.normalizedRect.minX * 1000)),\(Int($0.normalizedRect.minY * 1000)),\(Int($0.normalizedRect.width * 1000)),\(Int($0.normalizedRect.height * 1000))"
+            "\($0.id.rawValue):\($0.isOpen ? 1 : 0)\($0.isMinimized ? 1 : 0)\($0.isMaximized ? 1 : 0)\($0.pinned ? 1 : 0):\(Int($0.normalizedRect.minX * 1000)),\(Int($0.normalizedRect.minY * 1000)),\(Int($0.normalizedRect.width * 1000)),\(Int($0.normalizedRect.height * 1000))"
         }
         return ([wallpaper.rawValue, customTitle ?? "", focusedApp?.rawValue ?? ""] + wins).joined(separator: "|")
     }

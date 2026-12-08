@@ -941,6 +941,7 @@ final class LiveActivityEngine {
     // MARK: - Playback & Follow Controls
 
     func pauseFollowing() {
+        stopReplay()
         advanceTask?.cancel()
         isPresenting = false
         isPaused = true
@@ -948,6 +949,7 @@ final class LiveActivityEngine {
     }
 
     func resumeFollowing() {
+        stopReplay()
         isPaused = false
         isFollowing = true
         if !pendingQueue.isEmpty {
@@ -963,6 +965,7 @@ final class LiveActivityEngine {
     }
 
     func catchUpInstantly() {
+        stopReplay()
         pendingQueue.removeAll()
         isPaused = false
         isFollowing = true
@@ -992,6 +995,7 @@ final class LiveActivityEngine {
     }
 
     func stepBack() {
+        stopReplay()
         guard canStepBack else { return }
         isPaused = true
         isFollowing = false
@@ -1001,6 +1005,7 @@ final class LiveActivityEngine {
     }
 
     func stepForward() {
+        stopReplay()
         guard canStepForward else { return }
         historyIndex += 1
         let action = history[historyIndex]
@@ -1010,6 +1015,7 @@ final class LiveActivityEngine {
     }
 
     func jumpToHistory(_ index: Int) {
+        stopReplay()
         guard history.indices.contains(index) else { return }
         isPaused = true
         isFollowing = false
@@ -1037,6 +1043,54 @@ final class LiveActivityEngine {
         // Manual switch pauses auto-following so the user isn't yanked away
         isPaused = true
         isFollowing = false
+    }
+
+    // MARK: - Replay
+
+    /// Replays recorded actions from `index` onwards at the playback pace.
+    /// Replay redraws the apps from history only: it never reloads pages,
+    /// reruns commands or dispatches `onPresent`, so the remote machine and
+    /// the live desktop state are untouched. Live actions keep queueing.
+    private(set) var isReplaying = false
+    @ObservationIgnored private var replayTask: Task<Void, Never>? = nil
+    /// Called for each replayed step so the desktop can bring its app forward.
+    @ObservationIgnored var onReplayStep: ((LiveAction) -> Void)? = nil
+
+    func startReplay(from index: Int) {
+        guard history.indices.contains(index) else { return }
+        advanceTask?.cancel()
+        isPresenting = false
+        isPaused = true
+        isFollowing = false
+        isReplaying = true
+        historyIndex = index
+        applyPresentation(history[index], navigate: false)
+        onReplayStep?(history[index])
+        scheduleReplayStep()
+    }
+
+    func stopReplay() {
+        replayTask?.cancel()
+        replayTask = nil
+        isReplaying = false
+    }
+
+    private func scheduleReplayStep() {
+        replayTask?.cancel()
+        guard isReplaying, history.indices.contains(historyIndex) else { return }
+        let current = history[historyIndex]
+        let speedUp = reduceMotion || speed == .instant ? 100 : speed.multiplier
+        let seconds = Self.dwellSeconds(for: current) * ActivityDirector.dwellScale(for: current) / speedUp
+        replayTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.05, seconds) * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.isReplaying else { return }
+            guard self.historyIndex + 1 < self.history.count else { self.isReplaying = false; return }
+            self.historyIndex += 1
+            let next = self.history[self.historyIndex]
+            self.applyPresentation(next, navigate: false)
+            self.onReplayStep?(next)
+            self.scheduleReplayStep()
+        }
     }
 
     /// Called by LiveCodeEditorView when an edit finishes typing so the next
@@ -1093,6 +1147,8 @@ final class LiveActivityEngine {
             return
         }
         pendingQueue.append(action)
+        // Far behind: skim runs of reading and housekeeping (history keeps them).
+        if pendingQueue.count >= 6 { pendingQueue = ActivityDirector.skim(pendingQueue) }
         if isFollowing && !isPaused && isPresenting && pendingQueue.count == 4 {
             scheduleAdvance(after: 0.10)
         }
@@ -1111,7 +1167,7 @@ final class LiveActivityEngine {
         if jumpToEnd {
             playbackTick &+= 1
         }
-        scheduleAdvance(after: Self.dwellSeconds(for: action) / effectiveSpeedMultiplier)
+        scheduleAdvance(after: Self.dwellSeconds(for: action) * ActivityDirector.dwellScale(for: action) / effectiveSpeedMultiplier)
     }
 
     /// Called whenever an action becomes the visible one (live, queued,

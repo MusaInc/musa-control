@@ -119,6 +119,15 @@ struct WorkspaceCommands: Commands {
             Button("Snap Window Right") { snapFocused(.right) }.keyboardShortcut(.rightArrow, modifiers: [.control, .command])
             Button("Maximize Window") { snapFocused(.maximize) }.keyboardShortcut(.upArrow, modifiers: [.control, .command])
             Button("Next Window") { app.desktopTabs.activeTab?.cycleFocus() }.keyboardShortcut("`", modifiers: .command)
+            Button("Show All Windows") {
+                if let tab = app.desktopTabs.activeTab { withAnimation(Motion.overview) { tab.showOverview.toggle() } }
+            }.keyboardShortcut("o", modifiers: [.control, .command])
+            Button("Activity Timeline") {
+                if let tab = app.desktopTabs.activeTab { withAnimation(Motion.panel) { tab.showTimeline.toggle() } }
+            }.keyboardShortcut("t", modifiers: [.control, .command])
+            Button("Pin Window") {
+                if let tab = app.desktopTabs.activeTab, let k = tab.focusedApp { tab.togglePin(k) }
+            }.keyboardShortcut("k", modifiers: [.control, .command])
             Button("Minimize Window") {
                 if let tab = app.desktopTabs.activeTab, let k = tab.focusedApp { withAnimation(.snappy(duration: 0.24)) { tab.minimizeApp(k, userInitiated: true) } }
             }.keyboardShortcut("m", modifiers: .command)

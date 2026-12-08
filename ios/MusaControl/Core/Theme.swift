@@ -184,3 +184,35 @@ enum Fmt {
         return "\(Int(secs / 3600))h \(Int(secs / 60) % 60)m"
     }
 }
+
+/// Motion vocabulary: springs (interruptible by default) tuned per gesture,
+/// so windows, overview and controls move with one physical character.
+enum Motion {
+    /// Opening, closing, focusing and agent-driven arrangement.
+    static let window = Animation.spring(response: 0.38, dampingFraction: 0.86)
+    /// Snapping, tiling, maximizing.
+    static let snap = Animation.spring(response: 0.32, dampingFraction: 0.88)
+    /// Mission Control.
+    static let overview = Animation.spring(response: 0.46, dampingFraction: 0.84)
+    /// Small controls and state changes.
+    static let quick = Animation.snappy(duration: 0.2)
+    /// Panels sliding in.
+    static let panel = Animation.spring(response: 0.36, dampingFraction: 0.9)
+}
+
+extension ActivityScene {
+    var color: Color {
+        switch self {
+        case .idle: return Theme.textFaint
+        case .exploring: return Theme.yellow
+        case .editing: return Theme.purple
+        case .debugging: return Theme.red
+        case .testing: return Theme.green
+        case .building: return Theme.blue
+        case .git: return Theme.accent
+        case .browsing: return Theme.blue
+        case .visuals: return Theme.accent
+        case .desktop: return Theme.textDim
+        }
+    }
+}
