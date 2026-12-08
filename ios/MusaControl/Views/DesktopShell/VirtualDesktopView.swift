@@ -916,7 +916,7 @@ private struct DesktopDockView: View {
 
         return Button {
             withAnimation(Motion.window) {
-                if isFocused && isOpen { tab.minimizeApp(kind, userInitiated: true) } else { tab.openApp(kind, userInitiated: true) }
+                tab.openApp(kind, userInitiated: true)
             }
         } label: {
             VStack(spacing: 4) {

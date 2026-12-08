@@ -234,7 +234,7 @@ final class MusaControlUITests: XCTestCase {
     /// following, and the overview shows every window.
     func testFollowTimelineReplayAndOverview() {
         for appearance in ["dark", "light"] {
-            let app = launch(appearance: appearance)
+            let app = launch(orientation: .portrait, appearance: appearance)
             XCTAssertTrue(el(app, "desktop.agent.control").waitForExistence(timeout: 10), "following by default")
             sleep(6) // the fixture replay drives the director, pointer and windows
             snap(app, "follow-\(appearance)-1-director")

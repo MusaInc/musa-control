@@ -395,7 +395,16 @@ struct LiveTerminalStageView: View {
 enum TerminalOutputStyle {
     static let maxLines = 600
 
-    static func attributed(_ text: String) -> AttributedString {
+    /// Terminal control sequences (colours, cursor moves) as raw text.
+    private static let ansi = try? NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]|\u{1B}\\][^\u{07}]*\u{07}")
+
+    static func stripANSI(_ text: String) -> String {
+        guard text.contains("\u{1B}"), let ansi else { return text }
+        return ansi.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+    }
+
+    static func attributed(_ raw: String) -> AttributedString {
+        let text = stripANSI(raw)
         var lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         var out = AttributedString()
         if lines.count > maxLines {
