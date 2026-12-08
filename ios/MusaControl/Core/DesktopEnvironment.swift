@@ -309,7 +309,9 @@ final class AgentDesktopTab: Identifiable {
     var agentActiveFilePath: String? = nil
 
     /// Normalized dock icon centers reported by the dock view for accurate mouse travel.
-    var dockIconCenters: [DesktopAppKind: CGPoint] = [:]
+    /// Geometry only (window transitions read it); not observed, so the dock
+    /// reporting its layout can never invalidate the desktop that lays it out.
+    @ObservationIgnored var dockIconCenters: [DesktopAppKind: CGPoint] = [:]
 
     /// The window area (above the dock) in points, reported by the desktop
     /// view; background tabs keep the last size so their windows place well.

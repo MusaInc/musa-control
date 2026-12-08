@@ -164,8 +164,8 @@ struct VirtualDesktopView: View {
                 Button {
                     withAnimation(Motion.overview) { tab.showOverview = true }
                 } label: { Label("Show All Windows", systemImage: "square.grid.2x2") }
-                Toggle(isOn: Binding(get: { tab.autoArrange }, set: { tab.autoArrange = $0 })) {
-                    Label("Arrange for the Agent's Work", systemImage: "wand.and.rays")
+                Button { tab.autoArrange.toggle() } label: {
+                    Label("Arrange for the Agent's Work", systemImage: tab.autoArrange ? "checkmark" : "wand.and.rays")
                 }
             }
             Menu("Playback Speed") {
@@ -966,7 +966,8 @@ private struct DesktopDockView: View {
         let areaH = max(canvasSize.height - VirtualDesktopView.dockReserve, 200)
         let nx = min(max(frame.midX / canvasSize.width, 0.02), 0.98)
         let ny = frame.midY / areaH
-        tab.dockIconCenters[kind] = CGPoint(x: nx, y: ny)
+        let p = CGPoint(x: nx, y: ny)
+        if tab.dockIconCenters[kind] != p { tab.dockIconCenters[kind] = p }
     }
 }
 
