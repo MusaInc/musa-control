@@ -123,13 +123,16 @@ jobs:
             for t in "${T[@]}"; do t=$(echo "$t" | xargs); case "$t" in MusaControlUITests/*) sel+=("-only-testing:MusaControlUITests/$t");; esac; done
             [ ${#sel[@]} -gt 0 ] || { echo "No iPad UI tests selected"; exit 0; }
           fi
-          # Hang watcher: when the app sits on the CPU (a busy main thread),
-          # sample its stacks so a freeze shows where it is stuck.
-          ( n=0; while sleep 4; do
+          # Hang watcher: in UI-test mode the app drops tmp/musa-stall when its
+          # main thread stops answering; sample the process then (any CPU).
+          ( n=0; apps=~/Library/Developer/CoreSimulator/Devices/$SIM/data/Containers/Data/Application
+            while sleep 2; do
               pid=$(pgrep -x MusaControl | head -1); [ -n "$pid" ] || continue
-              cpu=$(ps -o %cpu= -p "$pid" | xargs | cut -d. -f1); [ -n "$cpu" ] || continue
-              if [ "$cpu" -ge 85 ] && [ $n -lt 6 ]; then n=$((n+1)); echo "$(date +%T) cpu=$cpu" >> build/hang-$n.txt; sample "$pid" 3 -mayDie >> build/hang-$n.txt 2>&1 || true; fi
+              echo "$(date +%T) pid=$pid cpu=$(ps -o %cpu= -p $pid | xargs)" >> build/hang-cpu.txt
+              m=$(find "$apps" -maxdepth 3 -name musa-stall -newer build/hang-cpu.txt.mark 2>/dev/null | head -1)
+              if [ -n "$m" ] && [ $n -lt 6 ]; then n=$((n+1)); cat "$m" > build/hang-$n.txt; sample "$pid" 2 -mayDie >> build/hang-$n.txt 2>&1 || true; touch build/hang-cpu.txt.mark; fi
             done ) & watcher=$!
+          touch build/hang-cpu.txt.mark
           xcodebuild test -project MusaControl.xcodeproj -scheme MusaControl -skipPackagePluginValidation -skipMacroValidation \
             -destination "id=$SIM" "${sel[@]}" \
             -resultBundlePath build/ui.xcresult CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/ui.log \

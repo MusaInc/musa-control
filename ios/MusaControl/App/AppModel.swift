@@ -165,6 +165,7 @@ final class AppModel {
         chatBrowser = NativeChatBrowser()
         let args = ProcessInfo.processInfo.arguments
         let fx = args.contains("-UITestFixtures")
+        if fx { StallWatchdog.start() }
         fixtures = fx
         if !fx { MachineStore.migrateIfNeeded() }
         // UI tests: -onboarding shows the first-run screens (no machine yet).
