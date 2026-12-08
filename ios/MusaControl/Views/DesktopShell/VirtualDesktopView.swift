@@ -150,23 +150,20 @@ struct VirtualDesktopView: View {
 
     private var appMenu: some View {
         Menu {
-            Section("Open") {
-                ForEach(DesktopAppKind.allCases) { kind in
-                    Button {
-                        withAnimation(Motion.window) { tab.openApp(kind, userInitiated: true) }
-                    } label: { Label(kind.title, systemImage: kind.icon) }
-                }
+            ForEach(DesktopAppKind.allCases) { kind in
+                Button {
+                    withAnimation(Motion.window) { tab.openApp(kind, userInitiated: true) }
+                } label: { Label(kind.title, systemImage: kind.icon) }
             }
-            Section("Windows") {
-                Button {
-                    withAnimation(Motion.snap) { tab.arrangeWindows() }
-                } label: { Label("Arrange Windows", systemImage: "rectangle.3.group") }
-                Button {
-                    withAnimation(Motion.overview) { tab.showOverview = true }
-                } label: { Label("Show All Windows", systemImage: "square.grid.2x2") }
-                Button { tab.autoArrange.toggle() } label: {
-                    Label("Arrange for the Agent's Work", systemImage: tab.autoArrange ? "checkmark" : "wand.and.rays")
-                }
+            Divider()
+            Button {
+                withAnimation(Motion.snap) { tab.arrangeWindows() }
+            } label: { Label("Arrange Windows", systemImage: "rectangle.3.group") }
+            Button {
+                withAnimation(Motion.overview) { tab.showOverview = true }
+            } label: { Label("Show All Windows", systemImage: "square.grid.2x2") }
+            Button { tab.autoArrange.toggle() } label: {
+                Label("Arrange for the Agent's Work", systemImage: tab.autoArrange ? "checkmark" : "wand.and.rays")
             }
             Menu("Playback Speed") {
                 ForEach(PlaybackSpeed.allCases) { sp in
@@ -183,10 +180,11 @@ struct VirtualDesktopView: View {
                 }
             }
         } label: {
-            let kind = tab.fullscreenApp ?? tab.focusedApp ?? .chat
             HStack(spacing: 6) {
-                AppGlyph(kind: kind, size: 18)
-                Text(kind.title)
+                Image(systemName: (tab.fullscreenApp ?? tab.focusedApp ?? .chat).icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                Text((tab.fullscreenApp ?? tab.focusedApp ?? .chat).title)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.text)
                     .lineLimit(1)
@@ -194,7 +192,6 @@ struct VirtualDesktopView: View {
                     .font(.system(size: 8.5, weight: .bold))
                     .foregroundStyle(Theme.textFaint)
             }
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("desktop.appmenu")
@@ -733,23 +730,20 @@ private struct DesktopWindowChrome<Content: View>: View {
             Button { withAnimation(Motion.snap) { tab.toggleFullscreen(window.id, userInitiated: false) } } label: {
                 Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right")
             }
-            Section("Halves") {
-                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .left) } } label: { Label("Left Half", systemImage: "rectangle.lefthalf.filled") }
-                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .right) } } label: { Label("Right Half", systemImage: "rectangle.righthalf.filled") }
-            }
-            Section("Thirds") {
-                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .left) } } label: { Label("Left Third", systemImage: "rectangle.leadingthird.inset.filled") }
-                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .center) } } label: { Label("Center Third", systemImage: "rectangle.center.inset.filled") }
-                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .right) } } label: { Label("Right Third", systemImage: "rectangle.trailingthird.inset.filled") }
-                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .leftTwo) } } label: { Label("Left Two Thirds", systemImage: "rectangle.split.3x1") }
-                Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .rightTwo) } } label: { Label("Right Two Thirds", systemImage: "rectangle.split.3x1") }
-            }
-            Section("Quarters") {
-                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .topLeft) } } label: { Label("Top Left", systemImage: "rectangle.inset.topleft.filled") }
-                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .topRight) } } label: { Label("Top Right", systemImage: "rectangle.inset.topright.filled") }
-                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .bottomLeft) } } label: { Label("Bottom Left", systemImage: "rectangle.inset.bottomleft.filled") }
-                Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .bottomRight) } } label: { Label("Bottom Right", systemImage: "rectangle.inset.bottomright.filled") }
-            }
+            Divider()
+            Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .left) } } label: { Label("Left Half", systemImage: "rectangle.lefthalf.filled") }
+            Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .right) } } label: { Label("Right Half", systemImage: "rectangle.righthalf.filled") }
+            Divider()
+            Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .left) } } label: { Label("Left Third", systemImage: "rectangle.leadingthird.inset.filled") }
+            Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .center) } } label: { Label("Center Third", systemImage: "rectangle.center.inset.filled") }
+            Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .right) } } label: { Label("Right Third", systemImage: "rectangle.trailingthird.inset.filled") }
+            Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .leftTwo) } } label: { Label("Left Two Thirds", systemImage: "rectangle.split.3x1") }
+            Button { withAnimation(Motion.snap) { tab.snapThird(window.id, to: .rightTwo) } } label: { Label("Right Two Thirds", systemImage: "rectangle.split.3x1") }
+            Divider()
+            Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .topLeft) } } label: { Label("Top Left", systemImage: "rectangle.inset.topleft.filled") }
+            Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .topRight) } } label: { Label("Top Right", systemImage: "rectangle.inset.topright.filled") }
+            Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .bottomLeft) } } label: { Label("Bottom Left", systemImage: "rectangle.inset.bottomleft.filled") }
+            Button { withAnimation(Motion.snap) { tab.snap(window.id, to: .bottomRight) } } label: { Label("Bottom Right", systemImage: "rectangle.inset.bottomright.filled") }
             Divider()
             Button { withAnimation(Motion.snap) { tab.arrangeWindows() } } label: { Label("Arrange All Windows", systemImage: "rectangle.3.group") }
         } label: {
