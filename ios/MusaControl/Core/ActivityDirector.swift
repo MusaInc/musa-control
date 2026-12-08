@@ -468,7 +468,7 @@ extension WindowLayout {
     /// Thirds layouts offered from a window's layout menu.
     enum Third: String, CaseIterable { case left, center, right, leftTwo, rightTwo }
 
-    static func rect(for third: Third, _ m: Metrics) -> CGRect {
+    static func thirdRect(_ third: Third, _ m: Metrics) -> CGRect {
         let b = m.bounds
         let w = (b.width - 2 * m.gapX) / 3
         switch third {

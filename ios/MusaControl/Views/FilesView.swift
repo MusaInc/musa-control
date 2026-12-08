@@ -343,7 +343,7 @@ struct FileBrowser: View {
             .frame(height: 26).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(files.openPath[projectId] == e.path ? Theme.hover : Theme.surface)
+        .listRowBackground(files.openPath[projectId] == e.path ? Theme.accent.opacity(0.16) : Theme.surface)
         .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10))
         .contextMenu {
             if !e.dir {

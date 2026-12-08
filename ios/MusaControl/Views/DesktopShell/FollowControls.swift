@@ -146,7 +146,6 @@ struct ActivityTimelinePanel: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.lineStrong, lineWidth: 0.5))
         .shadow(color: Theme.shadow, radius: 24, y: 10)
-        .accessibilityIdentifier("timeline.panel")
     }
 
     private func header(_ chapters: [ActivityChapter]) -> some View {

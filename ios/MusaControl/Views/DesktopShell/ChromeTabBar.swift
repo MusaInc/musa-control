@@ -98,9 +98,9 @@ struct ChromeTabBar: View {
             }
             .padding(.trailing, 10)
         }
-        .frame(height: 40)
-        .background(Theme.surface)
-        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+        .frame(height: 42)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 0.5) }
         .confirmationDialog(
             "Close Tab & Terminate Session?",
             isPresented: Binding(get: { closingTab != nil }, set: { if !$0 { closingTab = nil } }),
@@ -165,7 +165,7 @@ struct ChromeTabBar: View {
                     .font(.system(size: 12, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? Theme.text : Theme.textDim)
                     .lineLimit(1)
-                Text(tabSubtitle(agentType: tab.agentType, agent: agent, status: status))
+                Text(tabSubtitle(agentType: tab.agentType, agent: agent, status: status, scene: tab.scene))
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(status == "approval" ? Theme.yellow : Theme.textFaint)
                     .lineLimit(1).truncationMode(.middle)
@@ -192,14 +192,26 @@ struct ChromeTabBar: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .frame(height: 35)
-        .background(
-            UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 10)
-                .fill(isActive ? Theme.bg : Theme.surface.opacity(0.4))
-        )
-        .overlay(alignment: .bottom) {
-            if isActive { Rectangle().fill(Theme.accent).frame(height: 2) }
+        .frame(height: 34)
+        .background {
+            // The active tab is a raised card; the others sit flat on the bar.
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isActive ? Theme.bg : Color.clear)
+                .shadow(color: isActive ? Theme.shadow.opacity(0.7) : .clear, radius: 3, y: 1)
+                .overlay {
+                    if isActive { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.line, lineWidth: 0.5) }
+                }
         }
+        .overlay(alignment: .bottom) {
+            // A working agent's tab carries a thin line in the colour of its work.
+            if status == "working" {
+                Capsule().fill(tab.scene == .idle ? Theme.blue : tab.scene.color)
+                    .frame(height: 2).padding(.horizontal, 14).offset(y: 1)
+                    .transition(.opacity)
+            }
+        }
+        .hoverEffect(.highlight)
+        .animation(Motion.quick, value: isActive)
         .contentShape(Rectangle())
         .onTapGesture {
             store.selectTab(tab.id)
@@ -302,11 +314,11 @@ struct ChromeTabBar: View {
     }
 
     /// "Claude · Working", or "Claude · repo-name" / "Claude · ~/folder" when idle.
-    private func tabSubtitle(agentType: String, agent: Agent?, status: String) -> String {
+    private func tabSubtitle(agentType: String, agent: Agent?, status: String, scene: ActivityScene) -> String {
         let name = shortAgentName(agentType)
         switch status {
         case "approval": return "\(name) · Needs approval"
-        case "working": return "\(name) · Working"
+        case "working": return "\(name) · \(scene == .idle ? "Working" : scene.label)"
         case "paused": return "\(name) · Paused"
         case "ended": return "\(name) · Ended"
         default: break

@@ -528,7 +528,7 @@ final class AgentDesktopTab: Identifiable {
     func snapThird(_ kind: DesktopAppKind, to third: WindowLayout.Third) {
         guard var win = windows[kind] else { return }
         topZ += 1
-        win.normalizedRect = WindowLayout.rect(for: third, metrics)
+        win.normalizedRect = WindowLayout.thirdRect(third, metrics)
         win.isMaximized = false
         win.isMinimized = false
         win.zIndex = topZ

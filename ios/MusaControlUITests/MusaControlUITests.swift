@@ -229,6 +229,40 @@ final class MusaControlUITests: XCTestCase {
         snap(app, "github-follows-agent")
     }
 
+    /// Follow Agent: the director stages the fixture agent's work, the
+    /// timeline groups it into chapters, Replay plays history without
+    /// following, and the overview shows every window.
+    func testFollowTimelineReplayAndOverview() {
+        for appearance in ["dark", "light"] {
+            let app = launch(appearance: appearance)
+            XCTAssertTrue(el(app, "desktop.agent.control").waitForExistence(timeout: 10), "following by default")
+            sleep(6) // the fixture replay drives the director, pointer and windows
+            snap(app, "follow-\(appearance)-1-director")
+            el(app, "desktop.timeline").tap()
+            XCTAssertTrue(el(app, "timeline.close").waitForExistence(timeout: 5), "timeline opens")
+            sleep(1)
+            snap(app, "follow-\(appearance)-2-timeline")
+            let replay = el(app, "timeline.replay")
+            if replay.waitForExistence(timeout: 3) && replay.isEnabled {
+                replay.tap(); sleep(2)
+                snap(app, "follow-\(appearance)-3-replay")
+                XCTAssertTrue(el(app, "desktop.follow.agent").waitForExistence(timeout: 5), "replay hands the desktop to the user")
+            }
+            el(app, "timeline.close").tap(); sleep(1)
+            el(app, "desktop.overview").tap(); sleep(1)
+            XCTAssertTrue(el(app, "overview.done").waitForExistence(timeout: 5), "overview opens")
+            snap(app, "follow-\(appearance)-4-overview")
+            let tile = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@ AND identifier != %@", "overview.", "overview.done")).element(boundBy: 0)
+            XCTAssertTrue(tile.exists, "windows appear in the overview")
+            el(app, "overview.done").tap(); sleep(1)
+            if el(app, "desktop.follow.agent").exists { el(app, "desktop.follow.agent").tap() }
+            sleep(3)
+            XCTAssertTrue(el(app, "desktop.agent.control").waitForExistence(timeout: 5), "Follow Agent resumes")
+            snap(app, "follow-\(appearance)-5-following")
+            app.terminate()
+        }
+    }
+
     /// Physical keyboard navigation: ⌘T opens new desktop tab sheet, ⌘K opens quick switcher.
     func testKeyboardShortcuts() {
         let app = launch()

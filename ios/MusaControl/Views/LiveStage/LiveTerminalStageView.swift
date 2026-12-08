@@ -252,9 +252,9 @@ struct LiveTerminalStageView: View {
 
                         // Genuine terminal output
                         if !liveOutputText.isEmpty {
-                            Text(liveOutputText)
+                            Text(TerminalOutputStyle.attributed(liveOutputText))
                                 .font(.system(size: 12.5, design: .monospaced))
-                                .foregroundStyle(entry.ok == false ? Color(red: 1.0, green: 0.72, blue: 0.72) : Color.white.opacity(0.88))
+                                .foregroundStyle(Color.white.opacity(0.88))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         } else if entry.isRunning {
@@ -384,5 +384,42 @@ struct LiveTerminalStageView: View {
             }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
         }
+    }
+}
+
+
+/// Colours genuine command output for reading at a glance: failures red,
+/// passes green, warnings amber. Text is never changed, only coloured. Long
+/// output shows its tail (Copy output still copies everything), which keeps
+/// layout cheap while a build streams thousands of lines.
+enum TerminalOutputStyle {
+    static let maxLines = 600
+
+    static func attributed(_ text: String) -> AttributedString {
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var out = AttributedString()
+        if lines.count > maxLines {
+            let hidden = lines.count - maxLines
+            lines = Array(lines.suffix(maxLines))
+            var note = AttributedString("… \(hidden) earlier lines (Copy output copies all)\n")
+            note.foregroundColor = Color.white.opacity(0.4)
+            out += note
+        }
+        for (i, line) in lines.enumerated() {
+            var a = AttributedString(String(line) + (i == lines.count - 1 ? "" : "\n"))
+            if let c = color(for: line) { a.foregroundColor = c }
+            out += a
+        }
+        return out
+    }
+
+    static func color<S: StringProtocol>(for line: S) -> Color? {
+        let l = line.lowercased()
+        if l.contains("error") || l.contains("failed") || l.contains("fail:") || l.contains("exception") || l.contains("traceback") || l.contains("✗") || l.contains("fatal") {
+            return Color(red: 1.0, green: 0.55, blue: 0.53)
+        }
+        if l.contains("warning") || l.contains("warn ") || l.hasPrefix("warn") { return Color(red: 0.96, green: 0.80, blue: 0.42) }
+        if l.contains("passed") || l.contains("✓") || l.contains("success") || l.contains(" ok") || l.hasPrefix("ok ") { return Color(red: 0.50, green: 0.86, blue: 0.62) }
+        return nil
     }
 }
