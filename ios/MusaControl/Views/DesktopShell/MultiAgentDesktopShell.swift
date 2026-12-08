@@ -8,6 +8,13 @@ struct MultiAgentDesktopShell: View {
         @Bindable var app = app
         VStack(spacing: 0) {
             ChromeTabBar(showNewTabSheet: $app.showNewDesktopTab)
+            #if DEBUG && targetEnvironment(simulator)
+            if FollowRecording.enabled {
+                Text("Recorded VPS session · pauses shortened").font(Theme.caption)
+                    .foregroundStyle(Theme.textDim).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+            }
+            #endif
 
             if case .offline(let msg) = app.phase {
                 OfflineBar(message: msg)

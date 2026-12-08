@@ -13,7 +13,6 @@ struct LiveTerminalStageView: View {
     @State private var typedCommand: String = ""
     @State private var typingTask: Task<Void, Never>? = nil
     @State private var tmuxScreenTail: String = ""
-    @State private var cursorVisible = true
     @State private var terminalImage: InspectionImage?
 
     private var activeEntry: LiveTerminalEntry? {
@@ -71,11 +70,8 @@ struct LiveTerminalStageView: View {
         .task(id: "\(activeEntry?.id ?? ""):\(activeEntry?.isRunning ?? false)") {
             await pollTmuxIfNeeded()
         }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 530_000_000)
-                cursorVisible.toggle()
-            }
+        .onChange(of: engine.isPaused) { _, paused in
+            if paused { typingTask?.cancel(); typedCommand = activeEntry?.command ?? "" }
         }
         .sheet(item: $terminalImage) { image in
             FullScreenInspector(item: .images([image], initial: 0))
@@ -175,6 +171,9 @@ struct LiveTerminalStageView: View {
                     .background((ok ? Theme.green : Theme.red).opacity(0.15), in: Capsule())
                 }
 
+                if typedCommand != entry.command && !engine.isPaused {
+                    Text("Command replay").font(.caption2).foregroundStyle(.secondary)
+                }
                 if entry.isTest {
                     Text("Tests")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -245,7 +244,7 @@ struct LiveTerminalStageView: View {
                             Text(promptPrefix)
                                 .font(.system(size: 13, weight: .bold, design: .monospaced))
                                 .foregroundStyle(Theme.green)
-                            Text(typedCommand + (entry.isRunning && typedCommand.count < entry.command.count && cursorVisible ? "▍" : ""))
+                            Text(typedCommand + (entry.isRunning && typedCommand.count < entry.command.count ? "▍" : ""))
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(Color.white)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -291,7 +290,8 @@ struct LiveTerminalStageView: View {
                 }
                 .textSelection(.enabled)
                 .onChange(of: liveOutputText.count) { _, _ in
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    guard engine.isFollowing && !engine.isPaused else { return }
+                    withAnimation(engine.reduceMotion ? nil : .easeOut(duration: 0.12)) {
                         proxy.scrollTo("term-bottom", anchor: .bottom)
                     }
                 }
@@ -354,7 +354,7 @@ struct LiveTerminalStageView: View {
         }
         let full = entry.command
         let mult = engine.effectiveSpeedMultiplier
-        if mult >= 50.0 || full.count > 240 {
+        if engine.isPaused || mult >= 50.0 || full.count > 240 {
             typedCommand = full
             return
         }
@@ -367,7 +367,7 @@ struct LiveTerminalStageView: View {
                 let next = full.index(idx, offsetBy: chunk, limitedBy: full.endIndex) ?? full.endIndex
                 typedCommand = String(full[..<next])
                 idx = next
-                let delayNs = UInt64(max(8.0, 18.0 / max(0.4, mult)) * 1_000_000)
+                let delayNs = UInt64(max(16.7, 18.0 / max(0.4, mult)) * 1_000_000)
                 try? await Task.sleep(nanoseconds: delayNs)
             }
             typedCommand = full

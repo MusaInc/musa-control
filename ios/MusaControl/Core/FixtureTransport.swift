@@ -75,6 +75,14 @@ struct FixtureTransport: GatewayTransport {
         func reply(_ data: Data, _ status: Int = 200, type: String = "application/json") -> (Data, HTTPURLResponse) {
             (data, HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": type])!)
         }
+        #if DEBUG && targetEnvironment(simulator)
+        if FollowRecording.enabled {
+            if method == "GET", let (bytes, type) = FollowRecording.response(path: path, url: url) {
+                return reply(bytes, type: type)
+            }
+            return reply(Data("{}".utf8), 404)
+        }
+        #endif
         if method == "GET", path.range(of: "^/api/projects/[^/]+/(thumb|raw)$", options: .regularExpression) != nil,
            let u = Bundle.main.url(forResource: "shot-1", withExtension: "jpg", subdirectory: "Fixtures"), let d = try? Data(contentsOf: u) { return reply(d, type: "image/jpeg") }
         if method == "GET", path.range(of: "^/api/(screenshots/\\d+/image|images/events/\\d+)$", options: .regularExpression) != nil {

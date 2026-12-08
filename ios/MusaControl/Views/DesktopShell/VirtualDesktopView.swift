@@ -357,8 +357,14 @@ struct VirtualDesktopView: View {
                     // 3. Bottom translucent Application Dock
                     VStack {
                         Spacer()
-                        DesktopDockView(tab: tab, canvasSize: size)
-                            .padding(.bottom, 10)
+                        HStack(spacing: 14) {
+                            DesktopDockView(tab: tab, canvasSize: size)
+                            Spacer(minLength: 0)
+                            FollowActivityStrip(tab: tab, capacity: size.width >= 1060 ? 3 : 1)
+                                .frame(maxWidth: size.width >= 1060 ? 510 : 230)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 10)
                     }
                     .zIndex(9_000)
                 }
@@ -468,7 +474,10 @@ private struct DesktopWindowChrome<Content: View>: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isFocused ? Theme.lineStrong : Theme.line, lineWidth: 1)
+                .stroke(isFocused && tab.controlMode == .agent
+                        ? (tab.engine.currentAction?.surface.activityColor ?? Theme.lineStrong).opacity(0.72)
+                        : (isFocused ? Theme.lineStrong : Theme.line), lineWidth: isFocused ? 1.5 : 1)
+                .allowsHitTesting(false)
         }
         .shadow(color: Color.black.opacity(isFocused ? 0.26 : 0.10), radius: isFocused ? 22 : 8, y: isFocused ? 10 : 4)
         .overlay { resizeHandles(size: rect.size) }
@@ -776,9 +785,10 @@ private struct VirtualMouseOverlay: View {
 
             // Floating agent action pill
             if let tag = mouse.statusTag, !tag.isEmpty {
-                Text(tag)
+                Label(tag, systemImage: "cursorarrow.motionlines")
+                    .fixedSize(horizontal: true, vertical: true)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.onAccent)
                     .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3.5)
@@ -788,7 +798,9 @@ private struct VirtualMouseOverlay: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
-        .position(x: pt.x + 8, y: pt.y + 10)
+        .frame(width: 19, height: 24, alignment: .topLeading)
+        .fixedSize(horizontal: false, vertical: false)
+        .position(x: pt.x + 9.5, y: pt.y + 12)
         .onChange(of: mouse.clickCount) { _, _ in
             rippleScale = 0.25
             rippleOpacity = 0.85

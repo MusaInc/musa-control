@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 import CryptoKit
 @testable import MusaControl
 
@@ -409,6 +410,22 @@ final class DesktopPlaybackTests: XCTestCase {
         TimelineEvent(id: id, ts: Double(id), kind: kind, project: "demo", session: "claude:1", title: "t\(id)", detail: .object(detail), notify: 0)
     }
 
+    @MainActor
+    func testReadThenEditAndCommandResultCoalesceWithoutDiscardingEvidence() {
+        let engine = LiveActivityEngine()
+        engine.pauseFollowing()
+        engine.ingest(ev(1, "agent.read", ["path": .string("/src/main.py")]))
+        engine.ingest(ev(2, "agent.edit", ["path": .string("/src/main.py"), "writtenContent": .string("print(1)")]))
+        engine.ingest(ev(3, "agent.command", ["command": .string("python main.py")]))
+        engine.ingest(ev(4, "agent.command_done", ["command": .string("python main.py"), "ok": .bool(true)]))
+        XCTAssertEqual(engine.history.map(\.id), ["1", "2", "3", "4"])
+        XCTAssertEqual(engine.pendingQueue.map(\.id), ["2", "4"])
+        XCTAssertNil(engine.currentAction)
+        engine.catchUpInstantly()
+        XCTAssertEqual(engine.currentAction?.id, "4")
+        XCTAssertTrue(engine.pendingQueue.isEmpty)
+    }
+
     /// Regression: the queue used to advance only when the code editor finished
     /// an animation, so a burst behind a terminal action stalled the desktop.
     @MainActor
@@ -648,5 +665,18 @@ final class TerminalBurstTests: XCTestCase {
         }
         let visible = String(decoding: session.view.getTerminal().getBufferAsData(), as: UTF8.self)
         XCTAssertTrue(visible.contains("build completed"))
+    }
+}
+
+final class DisplayWakeTests: XCTestCase {
+    @MainActor func testForegroundIPadOwnsIdleTimer() {
+        let saved = UIApplication.shared.isIdleTimerDisabled
+        defer { UIApplication.shared.isIdleTimerDisabled = saved }
+        DisplayWakePolicy.apply(active: true, idiom: .pad)
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        DisplayWakePolicy.apply(active: false, idiom: .pad)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        DisplayWakePolicy.apply(active: true, idiom: .phone)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
     }
 }

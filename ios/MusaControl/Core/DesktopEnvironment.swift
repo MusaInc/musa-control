@@ -515,83 +515,41 @@ final class AgentDesktopTab: Identifiable {
         default:
             break
         }
-        let targetApp: DesktopAppKind = {
-            if case .runCommand(_, _, _, _, let isGit, _, _, _, _) = action.payload, isGit {
-                return .terminal
-            }
-            return DesktopAppKind.forSurface(action.surface)
-        }()
-
-        // Respect pinned surface
-        if let pinned = engine.pinnedSurface, DesktopAppKind.forSurface(pinned) != targetApp {
-            return
-        }
-
-        let mult = engine.effectiveSpeedMultiplier
-        let alreadyOpenAndFocused = (windows[targetApp]?.isOpen == true && windows[targetApp]?.isMinimized == false && focusedApp == targetApp)
-
-        // Background tab, instant or high-backpressure mode: open immediately without mouse hops
-        if mult >= 50.0 || !isVisible {
-            openApp(targetApp, userInitiated: false)
-            if let rect = windows[targetApp]?.normalizedRect {
-                mouse.position = CGPoint(x: rect.midX, y: rect.midY)
-                mouse.isVisible = true
-                mouse.statusTag = action.title
-            }
-            return
-        }
-
+        let target: DesktopAppKind
+        if case .runCommand(_, _, _, _, true, _, _, _, _) = action.payload { target = .terminal }
+        else { target = DesktopAppKind.forSurface(action.surface) }
+        if let pinned = engine.pinnedSurface, DesktopAppKind.forSurface(pinned) != target { return }
         mouseTask?.cancel()
+        mouse.isClicking = false
+        let changed = focusedApp != target || windows[target]?.isMinimized != false
+        let animated = isVisible && !engine.reduceMotion && engine.effectiveSpeedMultiplier < 50
+        if changed {
+            withAnimation(animated ? .easeOut(duration: 0.18) : nil) {
+                openApp(target, userInitiated: false)
+            }
+        }
+        // This is a local focus guide, not remote pointer telemetry. Remote
+        // desktops already carry their own cursor in the observed stream.
+        mouse.isVisible = animated && target != .remoteDesktop
+        guard mouse.isVisible, let rect = windows[target]?.normalizedRect else { return }
+        let dest = targetPoint(inside: rect, for: action)
+        let distance = hypot(dest.x - mouse.position.x, dest.y - mouse.position.y)
+        let duration = min(0.38, max(0.12, distance * 0.6)) / engine.effectiveSpeedMultiplier
+        mouse.statusTag = action.title
+        withAnimation(.timingCurve(0.22, 0.72, 0.22, 1, duration: duration)) { mouse.position = dest }
         mouseTask = Task { @MainActor in
-            mouse.isVisible = true
-            mouse.statusTag = action.title
-
-            // Step 1: If the target app isn't open (or is minimized), glide to its Dock icon and click it!
-            if !alreadyOpenAndFocused {
-                let dockPos = dockIconCenters[targetApp] ?? defaultDockPoint(for: targetApp)
-                withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: max(0.18, 0.42 / mult))) {
-                    mouse.position = dockPos
-                }
-                try? await Task.sleep(nanoseconds: UInt64(max(140.0, 380.0 / mult) * 1_000_000))
-                if Task.isCancelled { return }
-
-                // Click ripple on dock icon
-                mouse.isClicking = true
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled else { return }
+            if changed {
                 mouse.clickCount &+= 1
-                try? await Task.sleep(nanoseconds: UInt64(max(60.0, 110.0 / mult) * 1_000_000))
-                mouse.isClicking = false
-                if Task.isCancelled { return }
-
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                    openApp(targetApp, userInitiated: false)
-                }
-                try? await Task.sleep(nanoseconds: UInt64(max(90.0, 180.0 / mult) * 1_000_000))
-                if Task.isCancelled { return }
-            }
-
-            // Step 2: Glide mouse smoothly into the active working region of the window
-            if let rect = windows[targetApp]?.normalizedRect {
-                let dest = targetPoint(inside: rect, for: action)
-                withAnimation(.timingCurve(0.25, 0.9, 0.35, 1.0, duration: max(0.16, 0.36 / mult))) {
-                    mouse.position = dest
-                }
-                try? await Task.sleep(nanoseconds: UInt64(max(120.0, 340.0 / mult) * 1_000_000))
-                if Task.isCancelled { return }
-
-                // Subtle click/focus pulse inside the window
                 mouse.isClicking = true
-                mouse.clickCount &+= 1
-                try? await Task.sleep(nanoseconds: 90_000_000)
+                try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled else { return }
                 mouse.isClicking = false
             }
-
-            // Fade status tag gently after settling
-            try? await Task.sleep(nanoseconds: 2_200_000_000)
-            if !Task.isCancelled && mouse.statusTag == action.title {
-                withAnimation(.easeOut(duration: 0.3)) {
-                    mouse.statusTag = nil
-                }
-            }
+            try? await Task.sleep(for: .milliseconds(1150))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) { mouse.statusTag = nil; mouse.isVisible = false }
         }
     }
 

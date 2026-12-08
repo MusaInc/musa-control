@@ -121,6 +121,25 @@ struct LiveAction: Identifiable, Equatable {
     }
 }
 
+private extension LiveAction {
+    func canReplaceQueued(_ previous: LiveAction) -> Bool {
+        guard sessionId == previous.sessionId, projectId == previous.projectId,
+              abs(ts - previous.ts) <= 5_000 else { return false }
+        switch (previous.payload, payload) {
+        case let (.openFile(_, a, _, _), .openFile(_, b, _, _)),
+             let (.openFile(_, a, _, _), .editFile(_, b, _, _, _, _, _)),
+             let (.editFile(_, a, _, _, _, _, _), .editFile(_, b, _, _, _, _, _)):
+            return a == b
+        case let (.runCommand(_, a, _, _, _, _, _, _, true), .runCommand(_, b, _, _, _, _, _, _, false)):
+            return a == b
+        case let (.showImage(_, a?, _, _, _), .showImage(_, b?, _, _, _)):
+            return a == b
+        default:
+            return false
+        }
+    }
+}
+
 struct LiveOpenFile: Identifiable, Equatable {
     let id: String
     let projectId: String?
@@ -809,7 +828,7 @@ final class LiveActivityEngine {
             return
         }
         // Deduplicate by stable ID
-        if history.last?.id == action.id || pendingQueue.last?.id == action.id {
+        if history.contains(where: { $0.id == action.id }) {
             return
         }
 
@@ -882,6 +901,8 @@ final class LiveActivityEngine {
         let switched = activeSessionId != sessionId
         activeSessionId = sessionId
         if switched {
+            advanceTask?.cancel()
+            isPresenting = false
             history = []
             historyIndex = -1
             pendingQueue = []
@@ -920,6 +941,8 @@ final class LiveActivityEngine {
     // MARK: - Playback & Follow Controls
 
     func pauseFollowing() {
+        advanceTask?.cancel()
+        isPresenting = false
         isPaused = true
         isFollowing = false
     }
@@ -1020,8 +1043,8 @@ final class LiveActivityEngine {
     /// queued action plays without waiting out the rest of the edit's dwell.
     /// Other surfaces (and file reads, which "finish" instantly) rely on the
     /// dwell timer so they stay visible long enough to follow.
-    func notifyAnimationFinished() {
-        guard case .editFile = currentAction?.payload else { return }
+    func notifyAnimationFinished(for actionID: String? = nil) {
+        guard actionID == nil || actionID == currentAction?.id, case .editFile = currentAction?.payload else { return }
         advance()
     }
 
@@ -1063,22 +1086,16 @@ final class LiveActivityEngine {
     // MARK: - Internal Queueing & Coalescing
 
     private func enqueue(_ action: LiveAction) {
-        // Consolidate rapid consecutive edits to the same file or duplicate reads
-        if let last = pendingQueue.last {
-            if case .editFile(_, let p1, _, _, _, _, _) = last.payload,
-               case .editFile(_, let p2, _, _, _, _, _) = action.payload,
-               p1 == p2 {
-                pendingQueue[pendingQueue.count - 1] = action
-                return
-            }
-            if case .openFile(_, let p1, _, _) = last.payload,
-               case .openFile(_, let p2, _, _) = action.payload,
-               p1 == p2 {
-                pendingQueue[pendingQueue.count - 1] = action
-                return
-            }
+        // A read followed by its edit or a command followed by its result
+        // belongs to one on-screen action. The original events stay in history.
+        if let last = pendingQueue.last, action.canReplaceQueued(last) {
+            pendingQueue[pendingQueue.count - 1] = action
+            return
         }
         pendingQueue.append(action)
+        if isFollowing && !isPaused && isPresenting && pendingQueue.count == 4 {
+            scheduleAdvance(after: 0.10)
+        }
         if pendingQueue.count > maxQueue {
             pendingQueue.removeFirst(pendingQueue.count - maxQueue)
         }

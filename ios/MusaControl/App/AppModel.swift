@@ -495,6 +495,23 @@ final class AppModel {
     /// current time, so the deck and studio have something real to show.
     private struct LiveStep: Decodable { let after: Double; let event: TimelineEvent? }
     private func replayFixtureLive() async {
+        #if DEBUG && targetEnvironment(simulator)
+        if FollowRecording.enabled {
+            guard let d = FollowRecording.data("live.json"),
+                  let steps = try? JSONDecoder().decode([LiveStep].self, from: d) else { return }
+            try? await Task.sleep(for: .seconds(1))
+            let sample = FollowFrameSample()
+            sample.begin()
+            defer { sample.finish() }
+            for step in steps {
+                try? await Task.sleep(for: .seconds(step.after))
+                guard !Task.isCancelled else { return }
+                if let event = step.event { receive(event) }
+            }
+            try? await Task.sleep(for: .seconds(4))
+            return
+        }
+        #endif
         guard fixtures, !ProcessInfo.processInfo.arguments.contains("-noLive"),
               let u = Bundle.main.url(forResource: "live", withExtension: "json", subdirectory: "Fixtures"),
               let d = try? Data(contentsOf: u), let steps = try? JSONDecoder().decode([LiveStep].self, from: d), !steps.isEmpty else { return }

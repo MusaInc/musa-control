@@ -74,6 +74,12 @@ final class MusaControlUITests: XCTestCase {
         XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 10))
         XCTAssertTrue(el(app, "desktop.agent.control").waitForExistence(timeout: 10), "agent control in the menu bar")
         sleep(4) // let the fixture replay drive the pointer and windows
+        let eventButtons = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "follow.event."))
+        XCTAssertTrue(eventButtons.firstMatch.waitForExistence(timeout: 5))
+        eventButtons.firstMatch.tap()
+        let resume = el(app, "desktop.follow.agent")
+        XCTAssertTrue(resume.waitForExistence(timeout: 5), "inspecting a recorded event pauses follow")
+        resume.tap()
         snap(app, "workflow-1-agent-control")
 
         // Switch between agent tabs (each keeps its own desktop).

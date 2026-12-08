@@ -11,6 +11,7 @@ struct SettingsView: View {
     @State private var sshNote: String?
     @State private var trash: [TrashItem] = []
     @AppStorage("appearance") private var appearance = "system"
+    @AppStorage("display.keepIPadAwake") private var keepIPadAwake = true
     @State private var confirmUnpair = false
 
     var body: some View {
@@ -65,6 +66,9 @@ struct SettingsView: View {
             SwiftUI.Section {
                 Picker("Appearance", selection: $appearance) {
                     Text("Match \(Device.osName)").tag("system"); Text("Light").tag("light"); Text("Dark").tag("dark")
+                }
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    Toggle("Keep iPad awake while Musa Control is open", isOn: $keepIPadAwake)
                 }
                 Stepper("Terminal text \(Int(terminals.fontSize)) pt", value: Binding(get: { Double(terminals.fontSize) }, set: { terminals.setFontSize(CGFloat($0)) }), in: 9...24)
                 Toggle("Return sends message (Shift+Return for newline)", isOn: Binding(

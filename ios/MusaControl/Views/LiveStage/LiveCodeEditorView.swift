@@ -50,8 +50,12 @@ struct LiveCodeEditorView: View {
         .onDisappear {
             animationTask?.cancel()
         }
-        .task {
-            // Smooth 60fps-friendly cursor blink
+        .onChange(of: engine.isPaused) { _, paused in
+            if paused { animationTask?.cancel() }
+        }
+        .task(id: engine.isPaused || engine.reduceMotion) {
+            cursorVisible = true
+            guard !engine.isPaused && !engine.reduceMotion else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 520_000_000)
                 withAnimation(.easeInOut(duration: 0.12)) { cursorVisible.toggle() }
@@ -208,8 +212,8 @@ struct LiveCodeEditorView: View {
                 } else {
                     ScrollView([.vertical, .horizontal]) {
                         LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(displayedLines.enumerated()), id: \.offset) { idx, lineText in
-                                codeRow(index: idx, text: lineText)
+                            ForEach(displayedLines.indices, id: \.self) { idx in
+                                codeRow(index: idx, text: displayedLines[idx])
                                     .id(idx)
                             }
                         }
@@ -219,7 +223,7 @@ struct LiveCodeEditorView: View {
                     .textSelection(.enabled)
                     .onChange(of: cursorLine) { _, target in
                         guard let target, target >= 0, target < displayedLines.count else { return }
-                        withAnimation(.easeInOut(duration: 0.32)) {
+                        withAnimation(engine.reduceMotion ? nil : .easeOut(duration: 0.18)) {
                             proxy.scrollTo(target, anchor: .center)
                         }
                     }
@@ -345,14 +349,15 @@ struct LiveCodeEditorView: View {
             errorMessage = "File not available in the active project."
             return
         }
+        guard !Task.isCancelled else { return }
         let lines = text.components(separatedBy: "\n")
         displayedLines = lines
         await warmHighlightCache(lines: lines, path: path)
+        guard !Task.isCancelled else { return }
         let target = max(0, min((startLine ?? 1) - 1, max(0, lines.count - 1)))
         modifiedLines = []
         cursorLine = target
         cursorCol = 0
-        engine.notifyAnimationFinished()
     }
 
     private func loadAndAnimateEdit(
@@ -376,17 +381,21 @@ struct LiveCodeEditorView: View {
         }
         isLoading = false
 
-        let rebuilt = EditReconstructor.reconstruct(
+        guard !Task.isCancelled else { return }
+        let rebuilt = await Task.detached(priority: .userInitiated) { [currentText, previousText] in
+            EditReconstructor.reconstruct(
             currentFileText: currentText,
             previousFileText: previousText,
             diff: diff,
             edits: edits,
             writtenContent: writtenContent
-        )
+            )
+        }.value
+        guard !Task.isCancelled else { return }
 
         guard !rebuilt.afterLines.isEmpty || !rebuilt.beforeLines.isEmpty else {
             errorMessage = "No content available for this change."
-            engine.notifyAnimationFinished()
+            engine.notifyAnimationFinished(for: action?.id)
             return
         }
 
@@ -400,15 +409,16 @@ struct LiveCodeEditorView: View {
         await warmHighlightCache(lines: rebuilt.beforeLines + rebuilt.afterLines, path: path)
 
         // Instant mode or massive queue: jump straight to final state with subtle highlight
+        guard !Task.isCancelled else { return }
         let speedMult = engine.effectiveSpeedMultiplier
-        if speedMult >= 50.0 || rebuilt.steps.isEmpty {
+        if engine.isPaused || speedMult >= 50.0 || rebuilt.steps.isEmpty {
             displayedLines = rebuilt.afterLines
             cursorLine = max(0, min(rebuilt.firstChangedLine - 1, max(0, rebuilt.afterLines.count - 1)))
             cursorCol = 0
             modifiedLines = rebuilt.changedLines
             highlightFadeOpacity = 1.0
             scheduleHighlightFade()
-            engine.notifyAnimationFinished()
+            engine.notifyAnimationFinished(for: action?.id)
             return
         }
 
@@ -426,10 +436,12 @@ struct LiveCodeEditorView: View {
             let charBudgetMs: Double = insertedStepCount > 24 ? 2.5 : (insertedStepCount > 8 ? 7.0 : 14.0)
             let chunkSize = insertedStepCount > 24 ? 12 : (insertedStepCount > 8 ? 5 : 2)
 
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(2.4))
             for step in rebuilt.steps {
                 if Task.isCancelled { return }
                 let mult = max(0.3, engine.effectiveSpeedMultiplier)
-                if mult >= 50.0 { break }
+                if mult >= 50.0 || clock.now >= deadline { break }
 
                 switch step {
                 case .moveCursor(let line, let col):
@@ -470,7 +482,7 @@ struct LiveCodeEditorView: View {
                     } else {
                         var pos = fullText.startIndex
                         var col = 0
-                        while pos < fullText.endIndex {
+                        while pos < fullText.endIndex && clock.now < deadline {
                             if Task.isCancelled { return }
                             let stepEnd = fullText.index(pos, offsetBy: chunkSize, limitedBy: fullText.endIndex) ?? fullText.endIndex
                             let slice = String(fullText[..<stepEnd])
@@ -480,7 +492,7 @@ struct LiveCodeEditorView: View {
                             col = slice.count
                             cursorCol = col
                             pos = stepEnd
-                            let delayNs = UInt64(max(8.0, charBudgetMs / mult) * 1_000_000)
+                            let delayNs = UInt64(max(16.7, charBudgetMs / mult) * 1_000_000)
                             try? await Task.sleep(nanoseconds: delayNs)
                         }
                     }
@@ -497,7 +509,7 @@ struct LiveCodeEditorView: View {
                 modifiedLines = rebuilt.changedLines
                 selectedRange = nil
                 scheduleHighlightFade()
-                engine.notifyAnimationFinished()
+                engine.notifyAnimationFinished(for: action?.id)
             }
         }
     }
@@ -542,8 +554,8 @@ struct LiveCodeEditorView: View {
     }
 
     private func warmHighlightCache(lines: [String], path: String) async {
-        let unique = Array(Set(lines)).prefix(2500)
         let built: [String: AttributedString] = await Task.detached(priority: .userInitiated) {
+            let unique = Set(lines).prefix(2500)
             var dict: [String: AttributedString] = [:]
             dict.reserveCapacity(unique.count)
             for l in unique where !l.isEmpty {
@@ -551,7 +563,8 @@ struct LiveCodeEditorView: View {
             }
             return dict
         }.value
-        highlightCache.merge(built) { _, new in new }
+        guard !Task.isCancelled else { return }
+        highlightCache = built
     }
 
     private func iconForFile(_ name: String) -> String {

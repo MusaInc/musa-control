@@ -33,6 +33,10 @@ on:
         description: "Run the UI tests (screenshots of every section)"
         type: boolean
         default: true
+      follow_recordings:
+        description: "Capture provider replays and iPad frame timings"
+        type: boolean
+        default: false
       ui_only:
         description: "Only these UI tests, comma-separated Class/test (e.g. MusaControlUITests/testCommandDeck); empty = all"
         default: ""
@@ -138,6 +142,10 @@ jobs:
             -destination "id=$PHONE" "${sel[@]}" \
             -resultBundlePath build/phone.xcresult CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/phone.log \
             | awk '/error:|\*\* |Test Case .*(passed|failed)|Executed [0-9]/ && n++ < 300'
+
+      - name: Record Follow Agent on iPad
+        if: github.event_name == 'workflow_dispatch' && inputs.follow_recordings
+        run: bash ../tools/record-follow.sh
 
       - name: Export screenshots
         if: always()

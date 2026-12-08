@@ -27,6 +27,8 @@ struct MusaControlApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("appearance") private var appearance = "system"
 
+    @AppStorage("display.keepIPadAwake") private var keepIPadAwake = true
+
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -55,6 +57,9 @@ struct MusaControlApp: App {
                     }
                 }
         }
+        .onChange(of: keepIPadAwake && scenePhase == .active, initial: true) { _, active in
+            DisplayWakePolicy.apply(active: active, idiom: UIDevice.current.userInterfaceIdiom)
+        }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
@@ -69,6 +74,13 @@ struct MusaControlApp: App {
             }
         }
         .commands { WorkspaceCommands(app: app) }
+    }
+}
+
+@MainActor
+enum DisplayWakePolicy {
+    static func apply(active: Bool, idiom: UIUserInterfaceIdiom) {
+        UIApplication.shared.isIdleTimerDisabled = active && idiom == .pad
     }
 }
 
