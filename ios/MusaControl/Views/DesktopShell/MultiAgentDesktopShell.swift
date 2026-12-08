@@ -1,8 +1,6 @@
 import SwiftUI
 
-/// Primary iPad shell: Chrome-style multi-agent tab bar on top, with each tab
-/// rendering its own independent macOS-inspired Virtual Desktop. Inactive tabs
-/// remain preserved in `DesktopTabStore` without being rendered.
+/// Keeps visited session desktops alive until they close or iOS requests memory.
 struct MultiAgentDesktopShell: View {
     @Environment(AppModel.self) private var app
 
@@ -21,11 +19,10 @@ struct MultiAgentDesktopShell: View {
                 ZStack {
                     ForEach(app.desktopTabs.tabs.filter { $0.id == activeTab.id || visited.contains($0.id) }) { tab in
                         let selected = activeTab.id == tab.id
-                        VirtualDesktopView(tab: tab)
-                            .opacity(selected ? 1 : 0)
+                        SessionDesktopHost(tab: tab, selected: selected)
+                            .zIndex(selected ? 1 : 0)
                             .allowsHitTesting(selected)
                             .accessibilityHidden(!selected)
-                            .disabled(!selected)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -98,5 +95,30 @@ struct MultiAgentDesktopShell: View {
             }
             .padding(32)
         }
+    }
+}
+
+/// UIKit and WebKit descendants of an invisible SwiftUI stack can still be
+/// exposed to VoiceOver or keyboard focus. Hide the entire native subtree.
+private struct SessionDesktopHost: UIViewControllerRepresentable {
+    @Environment(AppModel.self) private var app
+    @Environment(TerminalStore.self) private var terminals
+    let tab: AgentDesktopTab
+    let selected: Bool
+
+    func makeUIViewController(context: Context) -> UIHostingController<AnyView> {
+        let desktop = VirtualDesktopView(tab: tab)
+            .environment(app)
+            .environment(app.desktop)
+            .environment(terminals)
+        return UIHostingController(rootView: AnyView(desktop))
+    }
+
+    func updateUIViewController(_ controller: UIHostingController<AnyView>, context: Context) {
+        let view = controller.view!
+        if !selected && !view.isHidden { view.endEditing(true) }
+        view.isHidden = !selected
+        view.accessibilityElementsHidden = !selected
+        controller.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
     }
 }

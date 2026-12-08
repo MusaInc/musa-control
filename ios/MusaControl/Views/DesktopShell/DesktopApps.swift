@@ -678,7 +678,9 @@ private struct DesktopBrowserApp: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 28)
+            .frame(height: 32)
+            .contentShape(Rectangle())
+            .onTapGesture { tab.takeManualControl(); addressFocused = true }
             .background(Theme.bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(addressFocused ? Theme.accent.opacity(0.6) : Theme.line, lineWidth: 1))
 
