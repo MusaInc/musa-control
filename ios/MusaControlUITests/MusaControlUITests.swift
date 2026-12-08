@@ -84,6 +84,8 @@ final class MusaControlUITests: XCTestCase {
         snap(app, "workflow-2-second-tab")
         first.tap(); sleep(1)
 
+        XCTAssertEqual(app.buttons.matching(identifier: "dock.terminal").count, 1,
+                       "only the active desktop participates in input and accessibility")
         // A dock click is a manual takeover; Follow Agent returns control.
         el(app, "dock.terminal").tap(); sleep(1)
         XCTAssertTrue(el(app, "desktop.follow.agent").waitForExistence(timeout: 5), "manual control shows Follow Agent")

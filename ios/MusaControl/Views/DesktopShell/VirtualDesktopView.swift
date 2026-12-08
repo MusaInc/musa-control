@@ -28,6 +28,10 @@ struct VirtualDesktopView: View {
                 .font(Theme.caption).padding(.horizontal, 12).padding(.vertical, 4)
             }
             desktopCanvas
+                .simultaneousGesture(TapGesture().onEnded { tab.takeManualControl() })
+                .simultaneousGesture(DragGesture(minimumDistance: 6).onChanged { _ in
+                    tab.takeManualControl()
+                })
         }
         .alert("Worktree", isPresented: Binding(get: { worktreeError != nil }, set: { if !$0 { worktreeError = nil } })) {
             Button("OK") { worktreeError = nil }
@@ -716,6 +720,7 @@ private struct DesktopDockView: View {
                     .fill(isOpen ? (isFocused ? Theme.accent : Theme.text.opacity(0.65)) : Color.clear)
                     .frame(width: 4.5, height: 4.5)
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .hoverEffect(.lift)

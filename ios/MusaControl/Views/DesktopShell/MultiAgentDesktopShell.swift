@@ -4,8 +4,6 @@ import SwiftUI
 struct MultiAgentDesktopShell: View {
     @Environment(AppModel.self) private var app
 
-    @State private var visited = Set<String>()
-
     var body: some View {
         @Bindable var app = app
         VStack(spacing: 0) {
@@ -16,23 +14,8 @@ struct MultiAgentDesktopShell: View {
             }
 
             if let activeTab = app.desktopTabs.activeTab {
-                ZStack {
-                    ForEach(app.desktopTabs.tabs.filter { $0.id == activeTab.id || visited.contains($0.id) }) { tab in
-                        let selected = activeTab.id == tab.id
-                        SessionDesktopHost(tab: tab, selected: selected)
-                            .zIndex(selected ? 1 : 0)
-                            .allowsHitTesting(selected)
-                            .accessibilityHidden(!selected)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onChange(of: activeTab.id, initial: true) { _, id in
-                    visited.formIntersection(app.desktopTabs.tabs.map(\.id))
-                    visited.insert(id)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                    visited = [activeTab.id]
-                }
+                SessionDesktopHost(tab: activeTab, openIDs: Set(app.desktopTabs.tabs.map(\.id)))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 emptyDesktopLaunchpad
             }
@@ -98,27 +81,53 @@ struct MultiAgentDesktopShell: View {
     }
 }
 
-/// UIKit and WebKit descendants of an invisible SwiftUI stack can still be
-/// exposed to VoiceOver or keyboard focus. Hide the entire native subtree.
+/// Keep inactive hosting controllers in memory, outside the responder and
+/// accessibility trees. Each controller retains its own SwiftUI and UIKit state.
 private struct SessionDesktopHost: UIViewControllerRepresentable {
     @Environment(AppModel.self) private var app
     @Environment(TerminalStore.self) private var terminals
     let tab: AgentDesktopTab
-    let selected: Bool
+    let openIDs: Set<String>
 
-    func makeUIViewController(context: Context) -> UIHostingController<AnyView> {
-        let desktop = VirtualDesktopView(tab: tab)
-            .environment(app)
-            .environment(app.desktop)
-            .environment(terminals)
-        return UIHostingController(rootView: AnyView(desktop))
+    func makeUIViewController(context: Context) -> DesktopContainer { DesktopContainer() }
+
+    func updateUIViewController(_ container: DesktopContainer, context: Context) {
+        container.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
+        container.show(tab.id, openIDs: openIDs) {
+            let desktop = VirtualDesktopView(tab: tab)
+                .environment(app)
+                .environment(app.desktop)
+                .environment(terminals)
+            return UIHostingController(rootView: AnyView(desktop))
+        }
+    }
+}
+
+private final class DesktopContainer: UIViewController {
+    private var desktops: [String: UIViewController] = [:]
+    private var selectedID: String?
+
+    func show(_ id: String, openIDs: Set<String>, make: () -> UIViewController) {
+        desktops = desktops.filter { openIDs.contains($0.key) }
+        guard selectedID != id else { return }
+        if let old = children.first {
+            old.view.endEditing(true)
+            old.willMove(toParent: nil)
+            old.view.removeFromSuperview()
+            old.removeFromParent()
+        }
+        let next = desktops[id] ?? make()
+        desktops[id] = next
+        selectedID = id
+        addChild(next)
+        next.view.frame = view.bounds
+        next.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(next.view)
+        next.didMove(toParent: self)
     }
 
-    func updateUIViewController(_ controller: UIHostingController<AnyView>, context: Context) {
-        let view = controller.view!
-        if !selected && !view.isHidden { view.endEditing(true) }
-        view.isHidden = !selected
-        view.accessibilityElementsHidden = !selected
-        controller.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        desktops = desktops.filter { $0.key == selectedID }
     }
 }
