@@ -15,7 +15,7 @@ struct FollowControl: View {
                 capsule(id: "desktop.agent.control", help: "The desktop follows the agent. Tap to pause following (⌃⌘P); the agent keeps working.") {
                     withAnimation(Motion.quick) { tab.takeManualControl() }
                 } label: {
-                    LiveDot(active: !reduceMotion)
+                    LiveDot(active: !reduceMotion && !DesktopDebug.noSymbolFX)
                     Text("Live").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.text)
                 }
                 .background(Theme.green.opacity(0.13), in: Capsule())

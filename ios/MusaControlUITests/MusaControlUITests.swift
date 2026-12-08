@@ -263,6 +263,37 @@ final class MusaControlUITests: XCTestCase {
         }
     }
 
+    /// Hand control back and forth and rearrange repeatedly; the app must
+    /// stay responsive. Variants switch one desktop feature off each.
+    private func stressFollowAndArrange(_ flags: [String]) {
+        let app = launch(extra: flags)
+        XCTAssertTrue(el(app, "desktop.agent.control").waitForExistence(timeout: 10))
+        sleep(3)
+        for i in 0..<6 {
+            el(app, i % 2 == 0 ? "dock.terminal" : "dock.files").tap()
+            XCTAssertTrue(el(app, "desktop.follow.agent").waitForExistence(timeout: 20), "responsive after manual takeover \(i)")
+            el(app, "desktop.follow.agent").tap()
+            XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 20), "responsive after Follow Agent \(i)")
+            sleep(1)
+        }
+        for i in 0..<3 {
+            el(app, "desktop.appmenu").tap()
+            let arrange = app.buttons["Arrange Windows"].firstMatch
+            XCTAssertTrue(arrange.waitForExistence(timeout: 20), "menu opens \(i)")
+            arrange.tap()
+            XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 20), "responsive after Arrange \(i)")
+            if el(app, "desktop.follow.agent").exists { el(app, "desktop.follow.agent").tap() }
+            sleep(1)
+        }
+        app.terminate()
+    }
+
+    func testStressAll() { stressFollowAndArrange([]) }
+    func testStressNoPointer() { stressFollowAndArrange(["-noPointer"]) }
+    func testStressNoSymbolFX() { stressFollowAndArrange(["-noSymbolFX"]) }
+    func testStressNoDockTransition() { stressFollowAndArrange(["-noDockTransition"]) }
+    func testStressNoDirectorLayout() { stressFollowAndArrange(["-noDirectorLayout"]) }
+
     /// Physical keyboard navigation: ⌘T opens new desktop tab sheet, ⌘K opens quick switcher.
     func testKeyboardShortcuts() {
         let app = launch()

@@ -226,7 +226,7 @@ struct VirtualDesktopView: View {
                     .foregroundStyle(scene.color)
                     .frame(width: 20, height: 20)
                     .background(scene.color.opacity(0.14), in: Circle())
-                    .symbolEffect(.pulse, isActive: working && !replaying && !reduceMotion)
+                    .symbolEffect(.pulse, isActive: working && !replaying && !reduceMotion && !DesktopDebug.noSymbolFX)
                 if replaying {
                     MiniBadge(text: "Replay", color: Theme.textDim)
                 } else if working {
@@ -403,7 +403,7 @@ struct VirtualDesktopView: View {
                 }
 
                 // The agent's pointer (never blocks real touches).
-                if tab.controlMode == .agent && tab.mouse.isVisible && !tab.showOverview {
+                if tab.controlMode == .agent && tab.mouse.isVisible && !tab.showOverview && !DesktopDebug.noPointer {
                     VirtualMouseOverlay(mouse: tab.mouse, canvasSize: area)
                         .zIndex(500_000)
                         .allowsHitTesting(false)
@@ -429,7 +429,7 @@ struct VirtualDesktopView: View {
 
     /// Windows open from, and minimize into, their dock icon.
     private func dockTransition(for win: DesktopWindowState, area: CGSize) -> AnyTransition {
-        guard !reduceMotion, let dock = tab.dockIconCenters[win.id], win.normalizedRect.width > 0, win.normalizedRect.height > 0 else {
+        guard !reduceMotion, !DesktopDebug.noDockTransition, let dock = tab.dockIconCenters[win.id], win.normalizedRect.width > 0, win.normalizedRect.height > 0 else {
             return .opacity
         }
         let r = win.normalizedRect

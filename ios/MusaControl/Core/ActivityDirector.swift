@@ -509,3 +509,13 @@ extension WindowLayout {
         }
     }
 }
+
+/// Launch switches used by UI tests to isolate desktop features (each turns
+/// one off). Absent in normal use, so every feature is on.
+enum DesktopDebug {
+    static let args = ProcessInfo.processInfo.arguments
+    static let noPointer = args.contains("-noPointer")
+    static let noSymbolFX = args.contains("-noSymbolFX")
+    static let noDockTransition = args.contains("-noDockTransition")
+    static let noDirectorLayout = args.contains("-noDirectorLayout")
+}

@@ -631,7 +631,7 @@ final class AgentDesktopTab: Identifiable {
         let animated = isVisible && !engine.reduceMotion && engine.effectiveSpeedMultiplier < 50
         let opening = windows[target]?.isOpen != true || windows[target]?.isMinimized != false
         let changed = cue.bringForward && (focusedApp != target || opening)
-        let arranging = cue.arrangement != nil && canAutoArrange
+        let arranging = cue.arrangement != nil && canAutoArrange && !DesktopDebug.noDirectorLayout
         if changed || arranging || opening {
             withAnimation(animated ? .spring(response: 0.42, dampingFraction: 0.86) : nil) {
                 if changed || opening { openApp(target, userInitiated: false) }
