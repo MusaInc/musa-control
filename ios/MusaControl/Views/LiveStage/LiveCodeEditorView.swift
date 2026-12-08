@@ -36,6 +36,11 @@ struct LiveCodeEditorView: View {
                 fileTabsBar
             }
             editorBreadcrumb
+            if case .editFile = action?.payload, action?.origin == .reconstructed {
+                Text("Reconstructed from recorded edits").font(Theme.caption)
+                    .foregroundStyle(Theme.textDim).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+            }
             codeCanvas
         }
         .background(Theme.bg)

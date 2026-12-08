@@ -8,6 +8,11 @@ import fcntl, os, pty, select, signal, struct, sys, termios
 def winsize(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
+def write_all(fd, data):
+    pending = memoryview(data)
+    while pending:
+        pending = pending[os.write(fd, pending):]
+
 def main():
     cols, rows, argv = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
     pid, fd = pty.fork()
@@ -28,12 +33,12 @@ def main():
                     break
                 if not data:
                     break
-                os.write(1, data)
+                write_all(1, data)
             if 0 in r:
                 data = os.read(0, 65536)
                 if not data:
                     break
-                os.write(fd, data)
+                write_all(fd, data)
             if ctl in r:
                 data = os.read(ctl, 1024)
                 if not data:

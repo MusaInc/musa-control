@@ -141,6 +141,9 @@ struct LiveTerminalEntry: Identifiable, Equatable {
     var ok: Bool?
     var exitCode: Int?
     var imageCommand: String? = nil
+    var cwd: String? = nil
+    var resultEventId: Int? = nil
+    var durationMs: Double? = nil
     let startedAt: Double
     var origin: PlaybackOrigin
 }
@@ -316,7 +319,7 @@ enum LiveActivityInterpreter {
                 sourceEvent: ev
             )
 
-        case "agent.command_done", "agent.command_failed", "agent.test":
+        case "terminal.command", "agent.command_done", "agent.command_failed", "agent.test":
             let cmd = detail?["command"]?.string ?? ev.title
             let output = detail?["output"]?.string ?? ""
             let isTest = ev.kind == "agent.test" || detail?["test"]?.bool == true
@@ -741,6 +744,7 @@ final class LiveActivityEngine {
     // Session & stage state
     var activeSessionId: String? = nil
     var currentAction: LiveAction? = nil
+    var reviewingHistory = false
     var activeSurface: LiveSurface = .codeEditor
     var history: [LiveAction] = []
     var historyIndex: Int = -1
@@ -781,7 +785,9 @@ final class LiveActivityEngine {
 
     /// Automatically accelerates animations when real agent activity arrives
     /// faster than it can be played back.
+    var reduceMotion = false
     var effectiveSpeedMultiplier: Double {
+        if reduceMotion { return 100 }
         if speed == .instant { return 100.0 }
         let base = speed.multiplier
         switch pendingQueue.count {
@@ -905,7 +911,8 @@ final class LiveActivityEngine {
         }
         if currentAction == nil || (isFollowing && !isPaused && switched) {
             if let last = history.last {
-                present(last, jumpToEnd: true)
+                historyIndex = history.count - 1
+                applyPresentation(last, navigate: false)
             }
         }
     }
@@ -967,26 +974,24 @@ final class LiveActivityEngine {
         isFollowing = false
         historyIndex -= 1
         let action = history[historyIndex]
-        applyPresentation(action)
+        applyPresentation(action, navigate: false)
     }
 
     func stepForward() {
         guard canStepForward else { return }
         historyIndex += 1
         let action = history[historyIndex]
-        applyPresentation(action)
-        if historyIndex == history.count - 1 && pendingQueue.isEmpty {
-            isPaused = false
-            isFollowing = true
-        }
+        applyPresentation(action, navigate: false)
+        isPaused = true
+        isFollowing = false
     }
 
     func jumpToHistory(_ index: Int) {
         guard history.indices.contains(index) else { return }
-        isPaused = index < history.count - 1
-        isFollowing = !isPaused
+        isPaused = true
+        isFollowing = false
         historyIndex = index
-        applyPresentation(history[index])
+        applyPresentation(history[index], navigate: false)
     }
 
     /// Focuses a specific action (e.g. tapped from the conversation) without
@@ -1097,11 +1102,21 @@ final class LiveActivityEngine {
     /// windows even while its tab is in the background.
     @ObservationIgnored var onPresent: ((LiveAction) -> Void)? = nil
 
-    private func applyPresentation(_ action: LiveAction) {
+    private func applyPresentation(_ action: LiveAction, navigate: Bool = true) {
+        reviewingHistory = !navigate
         currentAction = action
         activeSurface = action.surface
+        switch action.payload {
+        case .showImage, .showVisual:
+            if sessionImages.contains(where: { $0.id == action.id }) { activeImageId = action.id }
+        case .runCommand:
+            if let entry = terminalEntries.last(where: { $0.id == action.id || ($0.resultEventId != nil && $0.resultEventId == action.sourceEvent?.id) }) {
+                activeTerminalEntryId = entry.id
+            }
+        default: break
+        }
         playbackTick &+= 1
-        onPresent?(action)
+        if navigate { onPresent?(action) }
     }
 
     private func recordSurfaceArtifacts(for action: LiveAction) {
@@ -1117,10 +1132,13 @@ final class LiveActivityEngine {
             if !isRunning, let idx = terminalEntries.lastIndex(where: { $0.command == cmd && $0.isRunning }) {
                 terminalEntries[idx].isRunning = false
                 if let output, !output.isEmpty { terminalEntries[idx].output = output }
+                terminalEntries[idx].resultEventId = action.sourceEvent?.id
+                terminalEntries[idx].durationMs = action.sourceEvent?.detail?["durationMs"]?.number
+                terminalEntries[idx].cwd = action.sourceEvent?.detail?["cwd"]?.string ?? terminalEntries[idx].cwd
                 terminalEntries[idx].ok = ok
                 terminalEntries[idx].exitCode = exitCode
                 terminalEntries[idx].imageCommand = action.sourceEvent?.imageCommand ?? terminalEntries[idx].imageCommand
-                activeTerminalEntryId = terminalEntries[idx].id
+                if isFollowing { activeTerminalEntryId = terminalEntries[idx].id }
             } else {
                 let entry = LiveTerminalEntry(
                     id: action.id,
@@ -1133,6 +1151,7 @@ final class LiveActivityEngine {
                     ok: ok,
                     exitCode: exitCode,
                     imageCommand: action.sourceEvent?.imageCommand,
+                    cwd: action.sourceEvent?.detail?["cwd"]?.string, resultEventId: action.sourceEvent?.id, durationMs: action.sourceEvent?.detail?["durationMs"]?.number,
                     startedAt: action.ts,
                     origin: action.origin
                 )
@@ -1200,7 +1219,7 @@ final class LiveActivityEngine {
                 terminalEntries.removeFirst(terminalEntries.count - maxTerminalEntries)
             }
         }
-        activeTerminalEntryId = entry.id
+        if isFollowing || activeTerminalEntryId == nil { activeTerminalEntryId = entry.id }
     }
 
     private func appendImageItem(_ item: LiveImageItem) {
@@ -1213,6 +1232,6 @@ final class LiveActivityEngine {
                 sessionImages.removeFirst(sessionImages.count - maxImages)
             }
         }
-        activeImageId = item.id
+        if isFollowing || activeImageId == nil { activeImageId = item.id }
     }
 }

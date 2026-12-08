@@ -43,6 +43,11 @@ function followForCommand(cmd) {
   return { view: "terminal" };
 }
 
+function spawnProvider(runner, args, options) {
+  const [binary, ...argv] = [...runner.prefix, runner.binary, ...args];
+  return spawn(binary, argv, options);
+}
+
 export const PROVIDER_MODELS = {
   claude: {
     provider: "claude",
@@ -121,7 +126,7 @@ function makeApproval({ signature, kind = "command", question, command = null, c
 
 // ---------- Claude Code bidirectional stream-json runner ----------
 export class ClaudeStructuredRunner {
-  constructor({ id, sessionId, cwd, project, binary, mode, model, effort, resume, env, onEvent, onApproval, onState, onExit }) {
+  constructor({ id, sessionId, cwd, project, binary, prefix = [], mode, model, effort, resume, env, onEvent, onApproval, onState, onExit }) {
     this.id = id;
     this.agent = "claude";
     this.sessionId = resume || sessionId || crypto.randomUUID();
@@ -129,6 +134,7 @@ export class ClaudeStructuredRunner {
     this.cwd = cwd;
     this.project = project;
     this.binary = binary;
+    this.prefix = prefix;
     this.mode = mode || "default";
     this.model = model || null;
     this.effort = effort || null;
@@ -164,7 +170,7 @@ export class ClaudeStructuredRunner {
     if (this.model) args.push("--model", this.model);
     if (this.effort) args.push("--effort", this.effort);
 
-    this.proc = spawn(this.binary, args, {
+    this.proc = spawnProvider(this, args, {
       cwd: this.cwd,
       env: { ...process.env, ...this.env },
       stdio: ["pipe", "pipe", "pipe"],
@@ -508,7 +514,7 @@ export class ClaudeStructuredRunner {
 
 // ---------- Codex app-server JSON-RPC v2 runner ----------
 export class CodexStructuredRunner {
-  constructor({ id, sessionId, cwd, project, binary, mode, model, effort, resume, env, onEvent, onApproval, onState, onExit }) {
+  constructor({ id, sessionId, cwd, project, binary, prefix = [], mode, model, effort, resume, env, onEvent, onApproval, onState, onExit }) {
     this.id = id;
     this.agent = "codex";
     this.sessionId = resume || sessionId || null;
@@ -516,6 +522,7 @@ export class CodexStructuredRunner {
     this.cwd = cwd;
     this.project = project;
     this.binary = binary;
+    this.prefix = prefix;
     this.mode = mode || "default";
     this.model = model || null;
     this.effort = effort || null;
@@ -537,7 +544,7 @@ export class CodexStructuredRunner {
   }
 
   async start() {
-    this.proc = spawn(this.binary, ["app-server", "--stdio"], {
+    this.proc = spawnProvider(this, ["app-server", "--stdio"], {
       cwd: this.cwd,
       env: { ...process.env, ...this.env },
       stdio: ["pipe", "pipe", "pipe"],
@@ -774,14 +781,14 @@ export class CodexStructuredRunner {
         kind: !ok ? "agent.command_failed" : isTest ? "agent.test" : "agent.command_done",
         key: `cdone:${it.id || ++this.seq}`,
         title: cmd.slice(0, 160),
-        detail: { command: cmd, output: clip(out, 12000), exitCode: it.exitCode ?? it.exit_code, ok, itemId: it.id, commandRef: it.id },
+        detail: { command: cmd, cwd: it.cwd || this.cwd, durationMs: it.durationMs ?? it.duration_ms, output: clip(out, 12000), exitCode: it.exitCode ?? it.exit_code, ok, itemId: it.id, commandRef: it.id },
         follow: isTest ? { view: "tests" } : { view: "terminal" },
       });
     } else if (it.type === "fileChange" && it.changes) {
       const entries = Array.isArray(it.changes) ? it.changes.map((c) => [c.path, c]) : Object.entries(it.changes);
       for (const [filePath, info] of entries) {
         const diff = info?.diff || info?.unified_diff || null;
-        const change = info?.kind || info?.type || "update";
+        const change = info?.kind?.type || info?.type || (typeof info?.kind === "string" ? info.kind : "update");
         this.onEvent({
           kind: "agent.edit",
           key: `fc:${it.id}:${filePath}`,
@@ -840,7 +847,7 @@ export class CodexStructuredRunner {
 
 // ---------- Antigravity (agy acp) JSON-RPC runner ----------
 export class AgyStructuredRunner {
-  constructor({ id, sessionId, cwd, project, binary, mode, model, effort, resume, env, onEvent, onApproval, onState, onExit }) {
+  constructor({ id, sessionId, cwd, project, binary, prefix = [], mode, model, effort, resume, env, onEvent, onApproval, onState, onExit }) {
     this.id = id;
     this.agent = "gemini";
     this.sessionId = resume || sessionId || null;
@@ -848,6 +855,7 @@ export class AgyStructuredRunner {
     this.cwd = cwd;
     this.project = project;
     this.binary = binary;
+    this.prefix = prefix;
     this.mode = mode || "accept-edits";
     this.model = model || null;
     this.effort = effort || null;
@@ -871,7 +879,7 @@ export class AgyStructuredRunner {
 
   async start() {
     const args = ["acp", "--stdio", "--process-per-session"];
-    this.proc = spawn(this.binary, args, {
+    this.proc = spawnProvider(this, args, {
       cwd: this.cwd,
       env: { ...process.env, ...this.env },
       stdio: ["pipe", "pipe", "pipe"],

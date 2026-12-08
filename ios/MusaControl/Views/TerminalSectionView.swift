@@ -210,7 +210,7 @@ struct TerminalPane: View {
                         Image(systemName: "lock.trianglebadge.exclamationmark").font(.system(size: 24)).foregroundStyle(Theme.yellow)
                         Text(msg).font(Theme.label).multilineTextAlignment(.center).frame(maxWidth: 420)
                         HStack {
-                            if app.activeMachine?.usesSocketTerminal != true { Button("Open SSH settings") { app.go(.settings) } }
+                            if session.owner == nil && app.activeMachine?.usesSocketTerminal != true { Button("Open SSH settings") { app.go(.settings) } }
                             Button("Retry") { session.reconnectNow() }
                         }.font(Theme.label)
                     }
@@ -219,6 +219,21 @@ struct TerminalPane: View {
                     ProgressView("Connecting to \(app.activeMachine?.name ?? "workspace")…").padding(14).background(Theme.raised, in: RoundedRectangle(cornerRadius: 10))
                 default: EmptyView()
                 }
+            }
+        }
+        .sheet(isPresented: Binding(get: { session.pendingPaste != nil }, set: { if !$0 { session.pendingPaste = nil } })) {
+            NavigationStack {
+                TextEditor(text: Binding(get: { session.pendingPaste ?? "" }, set: { session.pendingPaste = $0 }))
+                    .font(Theme.monoSmall).padding().navigationTitle("Review terminal input")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { session.pendingPaste = nil } }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Send input") {
+                                if let value = session.pendingPaste { session.send(text: value) }
+                                session.pendingPaste = nil
+                            }.disabled(session.state != .connected)
+                        }
+                    }
             }
         }
         .onAppear { if session.state == .idle || session.state == .closed { session.open() } }
@@ -236,12 +251,12 @@ struct TerminalCopyMenu: View {
     var body: some View {
         Menu {
             ForEach([50, 100, 250], id: \.self) { count in
-                Button("Copy last \\(count) lines") {
+                Button("Copy last \(count) lines") {
                     copied = session.copyRecentLines(count)
                 }
             }
             if copied > 0 {
-                Text("Copied \\(copied) lines")
+                Text("Copied \(copied) lines")
             }
         } label: {
             Image(systemName: copied > 0 ? "checkmark" : "doc.on.doc")

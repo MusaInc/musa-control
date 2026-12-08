@@ -430,6 +430,21 @@ final class DesktopPlaybackTests: XCTestCase {
     }
 
     @MainActor
+    func testHistoryInspectionNeverDispatchesDesktopActions() {
+        let engine = LiveActivityEngine()
+        engine.ingest(ev(1, "agent.read", ["path": .string("/repo/a.swift")]))
+        engine.ingest(ev(2, "agent.command", ["command": .string("touch output.txt")]))
+        engine.catchUpInstantly()
+        var dispatched = 0
+        engine.onPresent = { _ in dispatched += 1 }
+        engine.stepBack()
+        engine.stepForward()
+        engine.jumpToHistory(0)
+        XCTAssertEqual(engine.historyIndex, 0)
+        XCTAssertEqual(dispatched, 0)
+    }
+
+    @MainActor
     func testManualControlQueuesAndFollowAgentCatchesUp() {
         let e = LiveActivityEngine()
         e.activeSessionId = "claude:1"

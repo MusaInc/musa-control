@@ -6,6 +6,8 @@ import SwiftUI
 struct MultiAgentDesktopShell: View {
     @Environment(AppModel.self) private var app
 
+    @State private var visited = Set<String>()
+
     var body: some View {
         @Bindable var app = app
         VStack(spacing: 0) {
@@ -16,9 +18,24 @@ struct MultiAgentDesktopShell: View {
             }
 
             if let activeTab = app.desktopTabs.activeTab {
-                VirtualDesktopView(tab: activeTab)
-                    .id(activeTab.id)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ZStack {
+                    ForEach(app.desktopTabs.tabs.filter { $0.id == activeTab.id || visited.contains($0.id) }) { tab in
+                        let selected = activeTab.id == tab.id
+                        VirtualDesktopView(tab: tab)
+                            .opacity(selected ? 1 : 0)
+                            .allowsHitTesting(selected)
+                            .accessibilityHidden(!selected)
+                            .disabled(!selected)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: activeTab.id, initial: true) { _, id in
+                    visited.formIntersection(app.desktopTabs.tabs.map(\.id))
+                    visited.insert(id)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    visited = [activeTab.id]
+                }
             } else {
                 emptyDesktopLaunchpad
             }

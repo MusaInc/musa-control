@@ -35,13 +35,18 @@ export function createFiles(cfg, projects, events, db) {
   fs.mkdirSync(trash, { recursive: true });
   const ignored = new Set(cfg.ignoreDirs);
 
+  // The Computer browser is the paired account's interactive filesystem.
+  // Project watchers, static hosting and project-scoped APIs retain their own filters.
+  const resolve = (id, rel, options = {}) =>
+    projects.resolveInside(id, rel, { ...options, allowSecret: id === "root" });
+
   async function list(id, rel = "") {
-    const { full, rel: r, project } = projects.resolveInside(id, rel);
+    const { full, rel: r, project } = resolve(id, rel);
     const entries = await fsp.readdir(full, { withFileTypes: true });
     const out = [];
     for (const e of entries) {
       const childRel = path.posix.join(r, e.name);
-      if (projects.isSecret(childRel)) continue;
+      if (id !== "root" && projects.isSecret(childRel)) continue;
       let st; try { st = await fsp.stat(path.join(full, e.name)); } catch { continue; }
       out.push({ name: e.name, path: childRel, dir: st.isDirectory(), size: st.size, mtime: st.mtimeMs,
         ignored: st.isDirectory() && ignored.has(e.name), hidden: e.name.startsWith(".") });
@@ -51,14 +56,18 @@ export function createFiles(cfg, projects, events, db) {
   }
 
   async function read(id, rel) {
-    const { full, rel: r } = projects.resolveInside(id, rel);
-    const st = await fsp.stat(full);
-    if (st.isDirectory()) throw Object.assign(new Error("Is a directory"), { status: 400 });
-    const meta = { path: r, size: st.size, mtime: st.mtimeMs, mime: mimeOf(r) };
-    if (st.size > cfg.watch.textLimitBytes * 4) return { ...meta, text: null, binary: true, tooLarge: true };
-    const buf = await fsp.readFile(full);
-    if (!looksText(buf, r)) return { ...meta, text: null, binary: true, sha: sha1(buf) };
-    return { ...meta, text: buf.toString("utf8"), binary: false, sha: sha1(buf) };
+    const { full, rel: r } = resolve(id, rel);
+    const file = await fsp.open(full, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      const st = await file.stat({ bigint: true });
+      if (!st.isFile()) throw Object.assign(new Error("Open a regular file"), { status: 400 });
+      const meta = { path: r, size: Number(st.size), mtime: Number(st.mtimeNs) / 1e6, mime: mimeOf(r),
+        version: [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join("-") };
+      if (meta.size > cfg.watch.textLimitBytes * 4) return { ...meta, text: null, binary: true, tooLarge: true };
+      const buf = await file.readFile();
+      if (!looksText(buf, r)) return { ...meta, text: null, binary: true, sha: sha1(buf) };
+      return { ...meta, text: buf.toString("utf8"), binary: false, sha: sha1(buf) };
+    } finally { await file.close(); }
   }
 
   // baseSha: the SHA the client loaded. If the file changed since (an agent
@@ -66,7 +75,7 @@ export function createFiles(cfg, projects, events, db) {
   // can show a merge view instead of clobbering the agent's work.
   const writes = new Map();
   async function write(id, rel, text, baseSha, options = {}) {
-    const key = projects.resolveInside(id, rel, { mustExist: false }).full;
+    const key = resolve(id, rel, { mustExist: false }).full;
     const previous = writes.get(key) || Promise.resolve();
     const pending = previous.catch(() => {}).then(() => writeUnlocked(id, rel, text, baseSha, options));
     writes.set(key, pending);
@@ -75,14 +84,14 @@ export function createFiles(cfg, projects, events, db) {
   }
 
   async function writeUnlocked(id, rel, text, baseSha, { force = false } = {}) {
-    const { full, rel: r, project } = projects.resolveInside(id, rel, { mustExist: false });
+    const { full, rel: r, project } = resolve(id, rel, { mustExist: false });
     let current = null;
     try { current = await fsp.readFile(full); } catch (e) { if (e.code !== "ENOENT") throw e; }
     if (current && !force && baseSha !== sha1(current)) {
       return { status: 409, body: { error: "The file changed on the server since you opened it.", currentSha: sha1(current), currentText: looksText(current, r) ? current.toString("utf8") : null } };
     }
     if (!current && baseSha && !force) return { status: 409, body: { error: "The file was deleted on the server.", currentSha: null } };
-    if (current && db) {
+    if (current && db && !projects.isSecret(r)) {
       const latest = db.raw.prepare("SELECT sha FROM revisions WHERE project=? AND path=? ORDER BY id DESC LIMIT 1").get(project.id, r);
       if (latest?.sha !== sha1(current)) db.raw.prepare("INSERT INTO revisions(project,path,ts,sha,size,content,source) VALUES(?,?,?,?,?,?,?)")
         .run(project.id, r, Date.now(), sha1(current), current.length, zlib.gzipSync(current), "disk");
@@ -101,7 +110,7 @@ export function createFiles(cfg, projects, events, db) {
       await fsp.unlink(tmp).catch(e => { if (e.code !== "ENOENT") throw e; });
     }
     const s = sha1(Buffer.from(text));
-    if (db) {
+    if (db && !projects.isSecret(r)) {
       const latest = db.raw.prepare("SELECT sha FROM revisions WHERE project=? AND path=? ORDER BY id DESC LIMIT 1").get(project.id, r);
       if (latest?.sha !== s) db.raw.prepare("INSERT INTO revisions(project,path,ts,sha,size,content,source) VALUES(?,?,?,?,?,?,?)")
         .run(project.id, r, Date.now(), s, Buffer.byteLength(text), zlib.gzipSync(Buffer.from(text)), "user");
@@ -111,23 +120,27 @@ export function createFiles(cfg, projects, events, db) {
   }
 
   async function upload(id, rel, buffer) {
-    const { full, rel: r, project } = projects.resolveInside(id, rel, { mustExist: false });
+    const { full, rel: r, project } = resolve(id, rel, { mustExist: false });
     if (fs.existsSync(full)) throw Object.assign(new Error("A file with that name already exists"), { status: 409 });
     await fsp.mkdir(path.dirname(full), { recursive: true });
-    await fsp.writeFile(full, buffer);
+    try { await fsp.writeFile(full, buffer, { flag: "wx" }); }
+    catch (error) {
+      if (error.code === "EEXIST") throw Object.assign(new Error("A file with that name already exists"), { status: 409 });
+      throw error;
+    }
     events.emit({ kind: "file.uploaded", project: project.id, title: `Uploaded ${r}`, detail: { path: r, bytes: buffer.length } });
     return { path: r, sha: sha1(buffer) };
   }
 
   async function mkdir(id, rel) {
-    const { full, rel: r } = projects.resolveInside(id, rel, { mustExist: false });
+    const { full, rel: r } = resolve(id, rel, { mustExist: false });
     await fsp.mkdir(full, { recursive: true });
     return { path: r };
   }
 
   async function move(id, from, to, { copy = false } = {}) {
-    const src = projects.resolveInside(id, from);
-    const dst = projects.resolveInside(id, to, { mustExist: false });
+    const src = resolve(id, from);
+    const dst = resolve(id, to, { mustExist: false });
     if (fs.existsSync(dst.full)) throw Object.assign(new Error("Destination already exists"), { status: 409 });
     await fsp.mkdir(path.dirname(dst.full), { recursive: true });
     if (copy) await fsp.cp(src.full, dst.full, { recursive: true, errorOnExist: true });
@@ -138,7 +151,7 @@ export function createFiles(cfg, projects, events, db) {
 
   // Deletion is recoverable: the entry moves to the gateway trash.
   async function remove(id, rel) {
-    const { full, rel: r, project } = projects.resolveInside(id, rel);
+    const { full, rel: r, project } = resolve(id, rel);
     if (!r) throw Object.assign(new Error("Refusing to delete the project root"), { status: 400 });
     const tid = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
     const dest = path.join(trash, tid);
@@ -164,7 +177,7 @@ export function createFiles(cfg, projects, events, db) {
     if (!/^[0-9]+-[0-9a-f]{8}$/.test(trashId)) throw Object.assign(new Error("Bad trash id"), { status: 400 });
     const dir = path.join(trash, trashId);
     const meta = JSON.parse(await fsp.readFile(path.join(dir, "meta.json"), "utf8"));
-    const dst = projects.resolveInside(meta.project, meta.path, { mustExist: false });
+    const dst = resolve(meta.project, meta.path, { mustExist: false });
     if (fs.existsSync(dst.full)) throw Object.assign(new Error("Something already exists at the original path"), { status: 409 });
     await fsp.mkdir(path.dirname(dst.full), { recursive: true });
     await fsp.rename(path.join(dir, "item"), dst.full);
@@ -173,14 +186,14 @@ export function createFiles(cfg, projects, events, db) {
   }
 
   async function search(id, query, { mode = "content", limit = 200, regex = false, caseSensitive = false, wholeWord = false, includeIgnored = false, folder = "", extension = "", signal } = {}) {
-    const { project } = projects.resolveInside(id, "");
+    const { project } = resolve(id, "");
     // Search only the folder asked for (the whole computer is never scanned:
     // built-in locations default to the home directory).
     if (!folder && projects.isBuiltin?.(id)) folder = path.relative(project.path, projects.home.path);
     folder = String(folder || "").replace(/^\/+|\/+$/g, "");
-    if (folder) projects.resolveInside(id, folder);
+    if (folder) resolve(id, folder);
     const target = folder || ".";
-    const accepts = p => !projects.isSecret(p) && (!folder || p.startsWith(folder.replace(/\/$/, "") + "/")) && (!extension || p.endsWith("." + extension.replace(/^\./, "")));
+    const accepts = p => (id === "root" || !projects.isSecret(p)) && (!folder || p.startsWith(folder.replace(/\/$/, "") + "/")) && (!extension || p.endsWith("." + extension.replace(/^\./, "")));
     const globs = includeIgnored ? ["--no-ignore"] : [];
     for (const d of cfg.ignoreDirs) globs.push("-g", `!${d}/`);
     if (mode === "name") {
@@ -202,7 +215,7 @@ export function createFiles(cfg, projects, events, db) {
       for (const match of fallback.stdout.matchAll(/([^\0]+)\0(\d+)\0([^\n]*)\n/g)) {
         const p = match[1].replace(/^\.\//, "");
         if (!accepts(p) || cfg.ignoreDirs.some(d => p.split("/").includes(d))) continue;
-        try { projects.resolveInside(id, p); } catch { continue; }
+        try { resolve(id, p); } catch { continue; }
         if (mode === "symbols" && !/\b(func|function|class|struct|enum|interface|type|def|fn|protocol|let|const|var)\s/.test(match[3])) continue;
         results.push({ path: p, line: Number(match[2]), text: match[3] });
         if (results.length >= limit) break;

@@ -170,7 +170,7 @@ struct ChromeTabBar: View {
                     .foregroundStyle(status == "approval" ? Theme.yellow : Theme.textFaint)
                     .lineLimit(1).truncationMode(.middle)
             }
-            .frame(width: isActive ? 150 : 128, alignment: .leading)
+            .frame(width: Device.isPhone ? 94 : (isActive ? 142 : 118), alignment: .leading)
 
             if isClosing {
                 ProgressView()
@@ -197,11 +197,8 @@ struct ChromeTabBar: View {
             UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 10)
                 .fill(isActive ? Theme.bg : Theme.surface.opacity(0.4))
         )
-        .overlay(alignment: .top) {
-            if isActive {
-                UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 10)
-                    .stroke(Theme.line, lineWidth: 1)
-            }
+        .overlay(alignment: .bottom) {
+            if isActive { Rectangle().fill(Theme.accent).frame(height: 2) }
         }
         .contentShape(Rectangle())
         .onTapGesture {
@@ -257,7 +254,7 @@ struct ChromeTabBar: View {
 
     private func requestClose(_ tab: AgentDesktopTab) {
         let agent = app.agent(tab.sessionId)
-        if let agent, agent.isLive && (agent.status == "working" || agent.status == "approval") {
+        if agent?.isLive == true || tab.terminalMode == "ssh" {
             closingTab = tab
         } else {
             Task { await performStrictClose(tab) }

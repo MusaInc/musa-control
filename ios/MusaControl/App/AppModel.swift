@@ -401,11 +401,9 @@ final class AppModel {
     func refreshAgents() async {
         if let a = try? await client.get("/api/agents", as: [Agent].self) {
             agents = a
-            if !Device.isPhone {
-                desktopTabs.bootstrapIfNeeded(from: a)
-                if focusedAgent == nil, let active = desktopTabs.activeTab {
-                    focusedAgent = active.sessionId
-                }
+            desktopTabs.bootstrapIfNeeded(from: a)
+            if focusedAgent == nil, let active = desktopTabs.activeTab {
+                focusedAgent = active.sessionId
             }
         }
     }
@@ -556,21 +554,10 @@ final class AppModel {
         workspace.open(project: project)
         filesProject = project
         FilesState.shared.open(project: project, path: path, line: line)
-        if !Device.isPhone, let tab = desktopTabs.activeTab {
-            let act = LiveAction(
-                id: "manual-open-\(project)-\(path)-\(line ?? 0)",
-                ts: Date().timeIntervalSince1970 * 1000,
-                sessionId: tab.sessionId,
-                agentLabel: "You",
-                projectId: project,
-                surface: .codeEditor,
-                origin: .liveStream,
-                title: (path as NSString).lastPathComponent,
-                subtitle: line.map { "Line \($0)" },
-                payload: .openFile(project: project, path: path, startLine: line, limit: nil),
-                sourceEvent: nil
-            )
-            tab.engine.focusAction(act)
+        if let tab = desktopTabs.activeTab {
+            let full = self.project(project)?.absolute(path) ?? path
+            tab.files.open(project: Project.computerId, path: Project.computer.relative(full) ?? path, line: line)
+            tab.codeMode = "manual"
             tab.openApp(.code, userInitiated: true)
         } else if section == .agents && !Device.isPhone {
             splitTool = .files
@@ -598,7 +585,7 @@ final class AppModel {
         focusedAgent = id
         section = .agents
         sheet = nil
-        if !Device.isPhone, let a = agent(id) {
+        if let a = agent(id) {
             desktopTabs.openOrSelectTab(for: a)
         }
         if let p = agent(id)?.project, let proj = project(p), !proj.isBuiltin {
@@ -610,8 +597,9 @@ final class AppModel {
 
     /// Starts a new, independent agent session in the account's home folder and
     /// opens it as a desktop tab. No project: the agent goes where the work is.
-    func openNewAgentTab(agent kind: String, model: String?, effort: String?, prompt: String = "") async throws {
+    func openNewAgentTab(agent kind: String, model: String?, effort: String?, prompt: String = "", cwd: String? = nil) async throws {
         var payload: [String: Any] = ["agent": kind, "runtime": "structured", "allowDuplicate": true]
+        if let cwd { payload["cwd"] = cwd }
         if let model { payload["model"] = model }
         if let effort { payload["effort"] = effort }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -641,20 +629,13 @@ final class AppModel {
             let alreadyStopped: Bool?
         }
 
-        if let a = agent(tab.sessionId), a.isLive {
-            // Only call /end for Musa-managed or structured sessions; verify server-side termination.
-            if a.managed != nil || a.isStructured {
-                let res = try await client.send(
-                    "POST",
-                    "/api/agents/\(tab.sessionId.pathSegment)/end",
-                    ["confirm": true],
-                    as: EndSessionResult.self
-                )
-                guard res.ok && (res.verified ?? true) else {
-                    throw GatewayError(status: 500, message: "Server could not verify session termination.", body: nil)
-                }
-            }
+        let result = try await client.send(
+            "POST", "/api/agents/\(tab.sessionId.pathSegment)/end", ["confirm": true], as: EndSessionResult.self
+        )
+        guard result.ok, result.verified == true else {
+            throw GatewayError(status: 409, message: "Session cleanup is pending. Retry closing this tab.", body: nil)
         }
+        TerminalStore.shared.forgetDesktop(tab.sessionId)
         streamingText[tab.sessionId] = nil
         streamingThinking[tab.sessionId] = nil
         streamingCommandOutput[tab.sessionId] = nil

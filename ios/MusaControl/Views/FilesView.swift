@@ -9,7 +9,12 @@ import UniformTypeIdentifiers
 @Observable
 final class FilesState {
     static let shared = FilesState()
-    var openPath: [String: String] = (UserDefaults.standard.dictionary(forKey: "files.open") as? [String: String]) ?? [:]
+    private let storageKey: String
+    var openPath: [String: String]
+    init(storageKey: String = "files.open") {
+        self.storageKey = storageKey
+        openPath = UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String] ?? [:]
+    }
     var browsePath: [String: String] = [:]
     var matches: [String: [SearchResult]] = [:]
     var tabs: [String: [String]] = [:]
@@ -26,18 +31,18 @@ final class FilesState {
         openPath[project] = path
         browsePath[project] = (path as NSString).deletingLastPathComponent
         jumpLine = line
-        UserDefaults.standard.set(openPath, forKey: "files.open")
+        UserDefaults.standard.set(openPath, forKey: storageKey)
     }
     func close(project: String) {
         openPath[project] = nil
         unsaved.remove(project)
-        UserDefaults.standard.set(openPath, forKey: "files.open")
+        UserDefaults.standard.set(openPath, forKey: storageKey)
     }
 }
 
 struct FilesSectionView: View {
     @Environment(AppModel.self) private var app
-    @State private var files = FilesState.shared
+    var files = FilesState.shared
     @State private var confirmClose: String?
     var body: some View {
         @Bindable var app = app
@@ -84,7 +89,7 @@ struct FileBrowser: View {
     let projectId: String
     var onOpen: () -> Void = {}
     @Environment(AppModel.self) private var app
-    @State private var files = FilesState.shared
+    var files = FilesState.shared
     @State private var listing: DirListing?
     @State private var expanded: Set<String> = []
     @State private var children: [String: [FileEntry]] = [:]
@@ -452,7 +457,7 @@ struct FileBrowser: View {
 struct FileViewerPanel: View {
     let projectId: String
     @Environment(AppModel.self) private var app
-    @State private var files = FilesState.shared
+    var files = FilesState.shared
     @State private var content: FileContent?
     @State private var text = ""
     @State private var baseSha: String?
@@ -673,7 +678,7 @@ struct FileViewerPanel: View {
         let ext = (path as NSString).pathExtension.lowercased()
         if let c = content, c.binary || c.tooLarge == true {
             if ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "avif"].contains(ext) {
-                AuthImage(path: "/api/projects/\(projectId.pathSegment)/raw", query: ["path": path, "v": String(c.mtime)]).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(Theme.terminalBg))
+                AuthImage(path: "/api/projects/\(projectId.pathSegment)/raw", query: ["path": path, "v": c.version ?? c.sha ?? String(c.mtime)]).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(Theme.terminalBg))
             } else if ["mp4", "mov", "m4v", "webm"].contains(ext) {
                 VideoPlayerView(url: app.client.url("/api/projects/\(projectId)/raw", ["path": path]), token: app.client.token)
             } else if ext == "pdf" {
@@ -692,7 +697,7 @@ struct FileViewerPanel: View {
             case "diff":
                 DiffView(diff: diff ?? "", emptyText: "No uncommitted changes against git HEAD").task(id: content?.sha) { await loadDiff() }
             case "history":
-                RevisionHistory(projectId: projectId, path: path, revisions: revisions)
+                RevisionHistory(projectId: projectId, path: path, revisions: revisions, files: files)
             default:
                 CodeEditor(text: $text, path: path, fontSize: 13, jumpLine: files.jumpLine, wordWrap: wordWrap,
                            onSelection: { selectedText = $0 }, onSave: { Task { await save(force: false) } }).id(path)
@@ -795,6 +800,7 @@ struct RevisionHistory: View {
     let projectId: String
     let path: String
     let revisions: [Revision]
+    var files = FilesState.shared
     @Environment(AppModel.self) private var app
     @State private var selected: Int?
     @State private var diff: String?
@@ -832,7 +838,7 @@ struct RevisionHistory: View {
                             Task {
                                 if let revision = try? await app.client.get("/api/revisions/\(selected)", as: RevisionText.self),
                                    let current = try? await app.client.get("/api/projects/\(projectId)/file", ["path": path], as: FileContent.self) {
-                                    let state = FilesState.shared
+                                    let state = files
                                     let key = projectId + "/" + path
                                     state.originals[key] = current
                                     state.drafts[key] = revision.text

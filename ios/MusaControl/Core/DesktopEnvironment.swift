@@ -1,3 +1,4 @@
+import WebKit
 import SwiftUI
 import Observation
 
@@ -226,6 +227,11 @@ final class AgentDesktopTab: Identifiable {
     var wallpaper: DesktopWallpaper
     let engine: LiveActivityEngine
     let browser = DesktopBrowserState()
+    @ObservationIgnored lazy var webDataStore = WKWebsiteDataStore.nonPersistent()
+    let files: FilesState
+    var terminalMode = "stream"
+    var codeMode = "live"
+    var photosMode = "live"
 
     /// Only the visible tab animates its pointer; background tabs still move
     /// their windows to follow their agent, instantly and without rendering.
@@ -267,6 +273,7 @@ final class AgentDesktopTab: Identifiable {
         customTitle: String? = nil,
         wallpaper: DesktopWallpaper = .studioAurora
     ) {
+        self.files = FilesState(storageKey: MachineStore.scoped("desktop.files." + sessionId, MachineStore.activeId))
         self.id = sessionId
         self.sessionId = sessionId
         self.projectId = projectId
@@ -318,7 +325,8 @@ final class AgentDesktopTab: Identifiable {
     }
 
     func openApp(_ kind: DesktopAppKind, userInitiated: Bool) {
-        if userInitiated && kind != .chat { takeManualControl() }
+        if userInitiated { engine.reviewingHistory = false }
+        if userInitiated { takeManualControl() }
         topZ += 1
         if var existing = windows[kind] {
             if !existing.isOpen && !existing.isMaximized {
@@ -392,7 +400,7 @@ final class AgentDesktopTab: Identifiable {
     }
 
     func focusWindow(_ kind: DesktopAppKind, userInitiated: Bool) {
-        if userInitiated && kind != .chat { takeManualControl() }
+        if userInitiated { takeManualControl() }
         guard var win = windows[kind] else {
             openApp(kind, userInitiated: userInitiated)
             return
@@ -479,6 +487,9 @@ final class AgentDesktopTab: Identifiable {
 
     func returnToAgentControl() {
         controlMode = .agent
+        codeMode = "live"
+        photosMode = "live"
+        terminalMode = "stream"
         // Presents the latest action, which choreographs the desktop via onPresent.
         engine.catchUpInstantly()
     }
@@ -802,13 +813,7 @@ final class DesktopTabStore {
             tab.ingest(ev, projects: projects, agentName: name)
             return
         }
-        // Project-scoped visual/screenshot events route to matching active tabs
-        if ev.session == nil, let proj = ev.project {
-            for tab in tabs where tab.projectId == proj {
-                let name = agents.first(where: { $0.id == tab.sessionId })?.agentName
-                tab.ingest(ev, projects: projects, agentName: name)
-            }
-        }
+
     }
 
     func ingestCommandDelta(sessionId: String, delta: String) {

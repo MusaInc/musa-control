@@ -11,15 +11,18 @@
 //   session (`mc-…`), so they survive app disconnects, and the agent's normal
 //   permission prompts stay in force.
 import fs from "node:fs";
+import os from "node:os";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { processTable, cwdOf } from "./platform.js";
 import * as tmux from "./tmux.js";
 import { parseAgyPrompt, parsePrompt, keysFor } from "./prompts.js";
-import { localImagePath, resolveImagePath } from "./image-paths.js";
+import { scopesAvailable, scopePrefix, stopScopes, processScope } from "./session-scopes.js";
+import { observeShell } from "./shell-activity.js";
+import { imagePathsIn, commandImageCwd, localImagePath, resolveImagePath } from "./image-paths.js";
 import { parseClaudeLine, parseCodexLine, parseGeminiLine } from "./transcripts.js";
-import { run } from "./exec.js";
+import { must, run } from "./exec.js";
 const BIN_DIR = new URL("../bin", import.meta.url).pathname; // musa-preview
 import { expand, resolveBinary } from "./config.js";
 import { agyArgs, agyRoot, agyConversations, agyWorkspaceConversation, agyModel, agySteps, createAgyImages, clean } from "./antigravity.js";
@@ -48,8 +51,13 @@ export function autoTitle(text) {
 }
 
 export function createAgents(cfg, db, projects, events, { watcher, screenshots, providerEnv, previewDir } = {}) {
+  db.raw.exec("CREATE TABLE IF NOT EXISTS session_scopes (owner TEXT PRIMARY KEY)");
+  const scoped = owner => Boolean(db.raw.prepare("SELECT 1 FROM session_scopes WHERE owner=?").get(owner));
   const paused = new Set(); // session keys frozen with SIGSTOP
   const sessions = new Map(); // key → session
+  const closing = new Map();
+  const shellStarts = new Map();
+  const observers = new Map();
   const structuredRunners = new Map(); // key → StructuredRunner
   const queues = new Map(); // key → [{ id, text, attachments, createdAt }]
   const files = new Map();    // transcript path → {key, offset, state, agent}
@@ -264,7 +272,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   function record(s, ev, { quiet }) {
     if (ev.kind === "agent.image") {
       const { candidate, ...detail } = ev.detail;
-      const cwd = detail.cwd || s.cwd;
+      const cwd = detail.cwd || s.workdir || s.cwd;
       const full = resolveImagePath(detail.path, cwd, cfg.home);
       if (candidate && (!full || !fs.existsSync(full))) return;
       ev = { ...ev, detail: { ...detail, ...(cwd ? { cwd } : {}), ...(full ? { path: full } : {}) },
@@ -435,6 +443,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     // Drop placeholder records once their process is gone.
     for (const [k, s] of sessions) if (s.pending && !s.pid) sessions.delete(k);
     for (const row of managedRows()) {
+      if (row.tmux.startsWith("structured:")) continue;
       const s = [...sessions.values()].find((x) => x.tmux?.session === row.tmux) || (row.session_id && sessions.get(`${row.agent}:${row.session_id}`));
       if (s) { s.managed = { id: row.id, tmux: row.tmux }; s.tmux = s.tmux || { session: row.tmux, target: row.tmux }; if (!row.session_id && s.sessionId) db.raw.prepare("UPDATE managed_agents SET session_id=? WHERE id=?").run(s.sessionId, row.id); }
     }
@@ -604,6 +613,8 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     if (conflict && mode !== "plan" && mode !== "read-only")
       throw Object.assign(new Error("An agent is already using this workspace. Open that session or start in a separate checkout."), { status: 409, body: { duplicate: conflict.id } });
     const id = crypto.randomUUID();
+    const withScope = await scopesAvailable();
+    if (withScope) db.raw.prepare("INSERT INTO session_scopes(owner) VALUES(?)").run(id);
     const pdir = previewDir ? previewDir(startProject?.id || "home") : null;
     if (pdir) fs.mkdirSync(pdir, { recursive: true });
     const binPath = { claude: cfg.claudeBinary, codex: cfg.codexBinary, gemini: agy }[agent];
@@ -621,7 +632,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     if (runtime === "structured") {
       const sessionObj = {
         key: `${agent}:${resume || id}`, agent, sessionId: resume || id, transcript: null,
-        cwd: startDir, workdir: startDir, cwdProject: startProject?.id || null, project: startProject?.id || null,
+        cwd: startDir, workdir: startDir, repo: projects.repoFor(startDir), cwdProject: startProject?.id || null, project: startProject?.id || null,
         title: autoTitle(prompt) || "New session", untitled: !prompt,
         lastPrompt: prompt || null, lastMessage: null, lastActivity: Date.now(), startedAt: Date.now(),
         model: model || null, effort: effort || null, turn: prompt ? "working" : "idle",
@@ -629,7 +640,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
         managed: { id, tmux: null, structured: true }, mode: "structured", pid: null, tmux: null,
       };
       const runner = createStructuredRunner({
-        agent, id, sessionId: resume || id, cwd: startDir, project: startProject?.id || null, binary: binPath,
+        agent, id, prefix: withScope ? scopePrefix(id, "agent") : [], sessionId: resume || id, cwd: startDir, project: startProject?.id || null, binary: binPath,
         mode, model, effort, resume, env: baseEnv,
         onEvent: (ev) => {
           sessionObj.lastActivity = Date.now();
@@ -657,7 +668,14 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
           try { db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), id); } catch {}
         },
       });
-      const started = await runner.start();
+      let started;
+      try { started = await runner.start(); }
+      catch (error) {
+        try { await runner.stop(); } catch {}
+        if (withScope && await stopScopes(id)) db.raw.prepare("DELETE FROM session_scopes WHERE owner=?").run(id);
+        await terminateTree(null, id);
+        throw error;
+      }
       sessionObj.pid = started.pid;
       sessionObj.sessionId = started.sessionId;
       sessionObj.key = started.key;
@@ -703,6 +721,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       if (prompt && !resume) args.push(prompt);
       cmd = args.map((a, i) => (i === 0 ? a : shq(a))).join(" ");
     }
+    if (withScope) cmd = scopePrefix(id, "agent").map(shq).join(" ") + " " + cmd;
     const env = { PATH: baseEnv.PATH };
     const keyEnv = providerEnv && !agy ? providerEnv(agent) : {};
     let pre = "";
@@ -827,7 +846,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     const uid = process.getuid?.();
     const out = [];
     let entries = [];
-    try { entries = await fsp.readdir("/proc"); } catch { return out; }
+    entries = await fsp.readdir("/proc");
     for (const e of entries) {
       if (!/^\d+$/.test(e)) continue;
       const pid = +e;
@@ -869,7 +888,11 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
 
   function isPidAlive(pid) {
     if (!pid || pid <= 1) return false;
-    try { process.kill(pid, 0); return true; } catch { return false; }
+    try {
+      process.kill(pid, 0);
+      if (process.platform === "linux") return !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+      return true;
+    } catch (e) { return e.code !== "ESRCH" && e.code !== "ENOENT"; }
   }
 
   async function terminateTree(rootPid, marker = null) {
@@ -902,62 +925,124 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   // Strictly ends a session Musa Control owns: cancels active work, terminates
   // the session process tree and child processes, cleans up tmux/queues/state,
   // and verifies termination server-side before returning.
-  async function end(id) {
+  function owner(s) {
+    return s.managed?.id || db.raw.prepare(
+      "SELECT id FROM managed_agents WHERE agent=? AND session_id=? ORDER BY created_at DESC LIMIT 1"
+    ).get(s.agent, s.sessionId)?.id;
+  }
+
+  function liveOwner(id) {
     const s = get(id);
-    const runner = structuredRunners.get(s.key);
-    if (runner) {
-      const rootPid = runner.pid || s.pid;
-      try { await runner.interrupt(); } catch {}
-      try { await runner.stop(); } catch {}
-      const result = await terminateTree(rootPid, s.managed?.id);
-      structuredRunners.delete(s.key);
-      paused.delete(s.key);
-      s.queued = [];
-      s.approval = null;
-      if (s.managed?.id) db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), s.managed.id);
-      events.emit({
-        kind: "agent.ended",
-        project: s.project,
-        session: s.key,
-        title: `Ended ${agentName(s.agent)} session`,
-        detail: { runtime: "structured", verified: result.verified, pidsKilled: result.killed.length },
-      });
-      s.managed = null; s.pid = null; s.turn = "idle";
-      return { ok: true, terminated: true, verified: result.verified, pidsKilled: result.killed.length };
-    }
-    if (s.managed) {
-      const rootPid = s.pid;
-      const tmuxName = s.managed.tmux;
-      if (paused.has(s.key)) {
-        try { await resumeAgent(id); } catch {}
+    if (!s.managed?.id || !s.pid || closing.has(s.key))
+      throw Object.assign(new Error("Session is no longer active"), { status: 409 });
+    return s;
+  }
+
+  async function desktopShell(id) {
+    const s = liveOwner(id);
+    if (shellStarts.has(s.key)) return shellStarts.get(s.key);
+    const marker = s.managed.id;
+    const name = `mc-desktop-${marker}`;
+    const create = (async () => {
+      if (!await tmux.hasSession(name)) {
+        const directory = s.workdir || s.cwd;
+        const historyDir = path.join(cfg.dataDir, "shell-history");
+        await fsp.mkdir(historyDir, { recursive: true, mode: 0o700 });
+        const shell = process.env.SHELL || os.userInfo().shell || "/bin/sh";
+        const command = path.basename(shell) === "bash"
+          ? `${shq(shell)} --rcfile ${shq(path.join(BIN_DIR, "desktop.bashrc"))} -i` : shq(shell);
+        const prefix = scoped(marker) ? scopePrefix(marker, "shell").map(shq).join(" ") + " " : "";
+        await tmux.newSession(name, directory, prefix + command,
+          { env: { [SESSION_MARKER]: marker, MUSA_SHELL_HISTORY: path.join(historyDir, marker) } });
+        await must("tmux", ["set-option", "-t", name, "status", "off", ";", "set-option", "-t", name, "remain-on-exit", "off"]);
       }
-      try { await tmux.sendKeys(tmuxName, ["C-c"]); await new Promise((r) => setTimeout(r, 250)); await tmux.sendKeys(tmuxName, ["C-c"]); } catch {}
-      const result = await terminateTree(rootPid, s.managed.id);
-      await tmux.kill(tmuxName).catch(() => {});
-      const tmuxGone = !(await tmux.hasSession(tmuxName).catch(() => false));
-      const verified = result.verified && tmuxGone;
-      paused.delete(s.key);
-      s.queued = [];
-      s.approval = null;
-      db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), s.managed.id);
-      events.emit({
-        kind: "agent.ended",
-        project: s.project,
-        session: s.key,
-        title: `Ended ${agentName(s.agent)} session`,
-        detail: { tmux: tmuxName, verified, pidsKilled: result.killed.length },
-      });
-      s.managed = null; s.tmux = null; s.pid = null; s.turn = "idle";
-      return { ok: true, terminated: true, verified, pidsKilled: result.killed.length };
+      liveOwner(id);
+      if (!observers.has(name)) {
+        const observer = observeShell(name, block => {
+          if (closing.has(s.key)) return;
+          const ref = crypto.randomUUID();
+          events.emit({ kind: "terminal.command", session: s.key, title: block.command,
+            detail: { ...block, ok: block.exitCode === 0, commandRef: ref } });
+          const cwd = commandImageCwd(block.command, block.cwd);
+          const lines = block.output.split(/\r?\n/).map(line => line.trim()).filter(line => line.length < 1024 && localImagePath(line));
+          const candidates = new Set([...lines, ...imagePathsIn(block.output)]);
+          for (const candidate of [...candidates].slice(0, 48)) {
+            const full = resolveImagePath(candidate, cwd, cfg.home);
+            if (full && fs.existsSync(full)) screenshots?.consider(full, { session: s.key,
+              commandRef: ref, source: "shell", explicit: true, requireDimensions: true }).catch(() => {});
+          }
+        }, () => { if (observers.get(name) === observer) observers.delete(name); });
+        observers.set(name, observer);
+        await observer.ready;
+        liveOwner(id);
+      }
+      return name;
+    })();
+    shellStarts.set(s.key, create);
+    try { return await create; } finally { shellStarts.delete(s.key); }
+  }
+
+  async function isSessionProcess(pid) {
+    if (process.platform !== "linux") return false;
+    if (await processScope(pid)) return true;
+    try {
+      return (await fsp.readFile(`/proc/${pid}/environ`)).toString().split("\0").some(field => field.startsWith(SESSION_MARKER + "="));
+    } catch { return true; }
+  }
+
+  async function ownsListener(id, pid) {
+    const s = liveOwner(id);
+    if (process.platform !== "linux") return (await processTree(s.pid)).includes(pid);
+    if (await processScope(pid) === s.managed?.id && s.managed?.id) return true;
+    try {
+      const fields = (await fsp.readFile(`/proc/${pid}/environ`)).toString().split("\0");
+      return fields.includes(`${SESSION_MARKER}=${s.managed.id}`);
+    } catch { return false; }
+  }
+
+  function end(id) {
+    const s = get(id);
+    if (!closing.has(s.key)) {
+      closing.set(s.key, finish(s).finally(() => closing.delete(s.key)));
     }
-    // Already stopped / historical session (no live process to kill)
-    if (!s.pid && !s.tmux) {
-      paused.delete(s.key);
-      s.queued = [];
-      s.approval = null;
-      return { ok: true, terminated: true, verified: true, alreadyStopped: true };
-    }
-    throw Object.assign(new Error("Only sessions launched from Musa Control can be ended here."), { status: 403 });
+    return closing.get(s.key);
+  }
+
+  async function finish(s) {
+    const marker = owner(s);
+    if (!s.managed && (s.pid || s.tmux))
+      throw Object.assign(new Error("Only sessions launched from Musa Control can be ended here."), { status: 403 });
+    if (!marker) return { ok: true, terminated: true, verified: true, alreadyStopped: true };
+
+    const runner = structuredRunners.get(s.key);
+    const rootPid = runner?.pid || (s.managed ? s.pid : null);
+    const agentPane = s.managed?.tmux;
+    const names = [`mc-desktop-${marker}`];
+    if (agentPane && !agentPane.startsWith("structured:")) names.push(agentPane);
+    await shellStarts.get(s.key)?.catch(() => {});
+    queues.delete(s.key);
+    // Take the process snapshot before interrupting the runner: it can exit
+    // and clear its in-memory ownership while the descendants keep working.
+    const result = await terminateTree(rootPid, marker);
+    for (const name of names) await tmux.kill(name);
+    const scopesGone = !scoped(marker) || await stopScopes(marker);
+    const remainder = await terminateTree(null, marker);
+    const panesGone = await Promise.all(names.map(name => tmux.confirmGone(name)));
+    const verified = scopesGone && result.verified && remainder.verified && panesGone.every(Boolean)
+      && !(await markedProcesses(marker)).length;
+    if (!verified) return { ok: false, terminated: false, verified: false };
+    db.raw.prepare("DELETE FROM session_scopes WHERE owner=?").run(marker);
+    await fsp.rm(path.join(cfg.dataDir, "shell-history", marker), { force: true });
+    const count = new Set([...result.killed, ...remainder.killed]).size;
+    if (!runner && !s.managed && count === 0) return { ok: true, terminated: true, verified, alreadyStopped: true };
+    structuredRunners.delete(s.key);
+    paused.delete(s.key);
+    prompts.delete(s.key);
+    db.raw.prepare("UPDATE managed_agents SET ended_at=? WHERE id=?").run(Date.now(), marker);
+    s.managed = null; s.tmux = null; s.pid = null; s.turn = "idle";
+    events.emit({ kind: "agent.ended", project: s.project, session: s.key,
+      title: `Ended ${agentName(s.agent)} session`, detail: { verified, pidsKilled: count } });
+    return { ok: true, terminated: true, verified, pidsKilled: count };
   }
 
   async function screen(id, { ansi = true, lines = 200 } = {}) {
@@ -972,14 +1057,23 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     const dir = path.join(cfg.dataDir, "attachments", p.id);
     await fsp.mkdir(dir, { recursive: true });
     const safe = String(name || "attachment").replace(/[^\w.-]+/g, "_").slice(-80);
-    const full = path.join(dir, `${Date.now()}-${safe}`);
+    const full = path.join(dir, `${crypto.randomUUID()}-${safe}`);
     await fsp.writeFile(full, buffer);
     return { path: full };
   }
 
   function modelsFor(provider) {
-    if (provider && PROVIDER_MODELS[provider]) return PROVIDER_MODELS[provider];
-    return PROVIDER_MODELS;
+    const catalogs = { ...PROVIDER_MODELS };
+    // Use the installed CLI's own account catalog when present. Reading it
+    // starts no agent and consumes no model tokens.
+    try {
+      const file = path.join(process.env.CODEX_HOME || path.join(cfg.home, ".codex"), "models_cache.json");
+      const cached = JSON.parse(fs.readFileSync(file, "utf8")).models;
+      const models = cached.filter(model => model.visibility === "list" && typeof model.slug === "string")
+        .map(model => ({ id: model.slug, label: model.display_name || model.slug, description: model.description || "" }));
+      if (models.length) catalogs.codex = { ...catalogs.codex, defaultModel: models[0].id, models };
+    } catch { /* Older CLI versions ship without a cached catalog. */ }
+    return catalogs[provider] || catalogs;
   }
 
   async function start() {
@@ -994,8 +1088,10 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
     clearInterval(timer); clearInterval(procTimer); clearInterval(promptTimer);
     for (const runner of structuredRunners.values()) runner.stop().catch(() => {});
     structuredRunners.clear();
+    for (const observer of observers.values()) observer.kill();
+    observers.clear();
     db.set("transcript-offsets", offsets);
   }
 
-  return { start, stop, list, get: (id) => view(get(id)), launch, send, queueMessage, removeQueued, updateMeta, modelsFor, answer, interrupt, pause, resume: resumeAgent, end, screen, attachFile, pollTranscripts, pollProcesses, pollPrompts, _sessions: sessions };
+  return { start, stop, list, get: (id) => view(get(id)), launch, send, queueMessage, removeQueued, updateMeta, modelsFor, answer, interrupt, pause, resume: resumeAgent, end, desktopShell, ownsListener, isSessionProcess, screen, attachFile, pollTranscripts, pollProcesses, pollPrompts, _sessions: sessions };
 }

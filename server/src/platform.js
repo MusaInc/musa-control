@@ -49,13 +49,13 @@ function etimeSeconds(s) { // [[dd-]hh:]mm:ss
 }
 
 // [{address, port, process, pid, cwd}]
-export async function listeningPorts() {
+export async function listeningPorts({ port, includeCwd = true } = {}) {
   const out = [];
   if (!IS_MAC && await hasCommand("ss")) {
     const r = await run("ss", ["-ltnpH"]);
     for (const line of r.stdout.split("\n")) {
       const m = line.match(/\s(127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|\*|[\d.]+):(\d+)\s.*?users:\(\("([^"]+)",pid=(\d+)/);
-      if (m) out.push({ address: m[1], port: +m[2], process: m[3], pid: +m[4], cwd: await cwdOf(+m[4]) });
+      if (m && (!port || +m[2] === port)) out.push({ address: m[1], port: +m[2], process: m[3], pid: +m[4], cwd: includeCwd ? await cwdOf(+m[4]) : null });
     }
     return out;
   }
@@ -67,9 +67,9 @@ export async function listeningPorts() {
     if (l.startsWith("p")) pid = +l.slice(1); else if (l.startsWith("c")) cmd = l.slice(1);
     else if (l.startsWith("n") && pid) {
       const m = l.match(/^n(.*):(\d+)$/);
-      if (!m || seen.has(`${pid}:${m[2]}`)) continue;
+      if (!m || (port && +m[2] !== port) || seen.has(`${pid}:${m[2]}`)) continue;
       seen.add(`${pid}:${m[2]}`);
-      out.push({ address: m[1], port: +m[2], process: cmd, pid, cwd: await cwdOf(pid) });
+      out.push({ address: m[1], port: +m[2], process: cmd, pid, cwd: includeCwd ? await cwdOf(pid) : null });
     }
   }
   return out;

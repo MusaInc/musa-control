@@ -1,6 +1,6 @@
 import XCTest
 
-/// iPhone: four tabs — Agents, Terminal, Files, Settings.
+/// iPhone uses the session desktop with one focused app.
 final class MusaControlPhoneUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = true
@@ -25,22 +25,23 @@ final class MusaControlPhoneUITests: XCTestCase {
     func testTabs() {
         for appearance in ["dark", "light"] {
             let app = launch(appearance: appearance)
-            for t in ["agents", "terminal", "files", "settings"] {
-                let b = app.buttons["tab.\(t)"]
-                XCTAssertTrue(b.waitForExistence(timeout: 8), "tab.\(t)")
-                b.tap(); sleep(2)
-                snap(app, "\(appearance)-tab-\(t)")
+            for kind in ["chat", "terminal", "files", "browser"] {
+                let button = app.buttons["dock." + kind]
+                XCTAssertTrue(button.waitForExistence(timeout: 8), "dock." + kind)
+                button.tap()
+                snap(app, "\(appearance)-\(kind)")
             }
             app.terminate()
         }
     }
 
-    func testAgentListThenDetail() {
+    func testNewSessionChooser() {
         let app = launch()
-        app.buttons["tab.agents"].tap(); sleep(2)
-        snap(app, "agents-list")
-        let first = app.cells.firstMatch
-        if first.waitForExistence(timeout: 5) { first.tap(); sleep(2); snap(app, "agent-detail") }
+        let add = app.buttons["tab.new"]
+        XCTAssertTrue(add.waitForExistence(timeout: 8))
+        add.tap()
+        XCTAssertTrue(app.buttons["newtab.agent.codex"].waitForExistence(timeout: 5))
+        snap(app, "new-session")
     }
 
     func testLandscape() {

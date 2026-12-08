@@ -8,6 +8,9 @@ struct VirtualDesktopView: View {
     @Environment(\.colorScheme) private var colorScheme
     let tab: AgentDesktopTab
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var worktreeError: String?
+    @State private var creatingWorktree = false
     @State private var canvasSize: CGSize = CGSize(width: 1100, height: 740)
 
     private var agent: Agent? { app.agent(tab.sessionId) }
@@ -15,8 +18,22 @@ struct VirtualDesktopView: View {
     var body: some View {
         VStack(spacing: 0) {
             desktopMenuBar
+            if let repo = agent?.repo, app.agents.contains(where: { $0.id != tab.sessionId && $0.isLive && $0.repo?.path == repo.path }) {
+                HStack {
+                    Label("Another session is using " + repo.name, systemImage: "square.stack")
+                    Spacer()
+                    Button("New tab in isolated worktree") { Task { await openWorktree(repo.path) } }
+                        .disabled(creatingWorktree)
+                }
+                .font(Theme.caption).padding(.horizontal, 12).padding(.vertical, 4)
+            }
             desktopCanvas
         }
+        .alert("Worktree", isPresented: Binding(get: { worktreeError != nil }, set: { if !$0 { worktreeError = nil } })) {
+            Button("OK") { worktreeError = nil }
+        } message: { Text(worktreeError ?? "") }
+        .onChange(of: reduceMotion, initial: true) { _, value in tab.engine.reduceMotion = value }
+        .transaction { if reduceMotion { $0.disablesAnimations = true } }
         .task(id: tab.sessionId) {
             await seedTabHistoryIfNeeded()
         }
@@ -25,6 +42,20 @@ struct VirtualDesktopView: View {
         .onChange(of: tab.persistSignature) { _, _ in
             app.desktopTabs.persist()
         }
+    }
+
+    private func openWorktree(_ checkout: String) async {
+        struct Created: Decodable { let path: String }
+        guard !creatingWorktree else { return }
+        creatingWorktree = true
+        defer { creatingWorktree = false }
+        var created: String?
+        do {
+            let result = try await app.client.send("POST", "/api/agents/\(tab.sessionId.pathSegment)/worktrees",
+                ["checkout": checkout], as: Created.self)
+            created = result.path
+            try await app.openNewAgentTab(agent: tab.agentType, model: tab.model, effort: nil, cwd: result.path)
+        } catch { worktreeError = (created.map { "Worktree created at " + $0 + ". " } ?? "") + error.localizedDescription }
     }
 
     // MARK: - Compact Top Menu Bar
@@ -73,7 +104,7 @@ struct VirtualDesktopView: View {
                 if tab.controlMode == .manual || tab.engine.queuedCount > 0 { historyStepper }
                 Button {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        tab.focusWindow(.chat, userInitiated: false)
+                        tab.focusWindow(.chat, userInitiated: true)
                     }
                 } label: {
                     Image(systemName: "bubble.left.and.bubble.right.fill")
@@ -139,7 +170,7 @@ struct VirtualDesktopView: View {
     @ViewBuilder private var activityIndicator: some View {
         if let approval = agent?.approval {
             Button {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { tab.focusWindow(.chat, userInitiated: false) }
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { tab.focusWindow(.chat, userInitiated: true) }
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "hand.raised.fill").font(.system(size: 10.5))
@@ -275,7 +306,7 @@ struct VirtualDesktopView: View {
                         .frame(width: size.width, height: size.height)
                         .background(Theme.bg)
                         .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                } else if size.width < 700 {
+                } else if Device.isPhone || size.width < 700 {
                     // Split View / Slide Over: too narrow for overlapping windows, so the
                     // focused app fills the space above the dock (the dock still switches).
                     let kind = tab.focusedApp ?? .chat
@@ -618,25 +649,24 @@ private struct DesktopDockView: View {
     private var agent: Agent? { app.agent(tab.sessionId) }
 
     var body: some View {
-        HStack(spacing: compact ? 6 : 10) {
+        HStack(spacing: compact ? 2 : 5) {
             ForEach(DesktopAppKind.allCases) { kind in
                 dockIcon(kind)
             }
         }
-        .padding(.horizontal, compact ? 8 : 14)
+        .padding(.horizontal, compact ? 4 : 8)
         .padding(.vertical, 8)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(Color.white.opacity(0.22), lineWidth: 1)
         }
-        .shadow(color: Color.black.opacity(0.28), radius: 20, y: 8)
+        .shadow(color: Color.black.opacity(0.08), radius: 5, y: 2)
     }
 
     private func dockIcon(_ kind: DesktopAppKind) -> some View {
         let isOpen = tab.windows[kind]?.isOpen == true
         let isFocused = tab.focusedApp == kind && tab.windows[kind]?.isMinimized == false
-        let colors = kind.accentColors
         let badgeCount: Int = {
             switch kind {
             case .chat: return agent?.approval != nil ? 1 : 0
@@ -657,19 +687,12 @@ private struct DesktopDockView: View {
         } label: {
             VStack(spacing: 4) {
                 ZStack(alignment: .topTrailing) {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(LinearGradient(colors: [colors.0, colors.1], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: compact ? 34 : 44, height: compact ? 34 : 44)
-                        .overlay {
-                            Image(systemName: kind.icon)
-                                .font(.system(size: compact ? 15 : 19, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Color.white.opacity(isFocused ? 0.55 : 0.18), lineWidth: isFocused ? 1.5 : 0.8)
-                        }
-                        .shadow(color: colors.0.opacity(isFocused ? 0.45 : 0.2), radius: isFocused ? 8 : 3, y: 3)
+                    Image(systemName: kind.icon)
+                        .font(.system(size: compact ? 16 : 18, weight: .medium))
+                        .foregroundStyle(isFocused ? Theme.accent : Theme.textDim)
+                        .frame(width: compact ? 36 : 42, height: compact ? 32 : 36)
+                        .background(isFocused ? Theme.accent.opacity(0.12) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6))
 
                     if badgeCount > 0 {
                         Text("\(badgeCount)")

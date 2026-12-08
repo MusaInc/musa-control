@@ -172,7 +172,7 @@ struct FileEntry: Codable, Hashable, Identifiable {
     let hidden: Bool?
 }
 struct DirListing: Codable { let project: String; let path: String; let entries: [FileEntry] }
-struct FileContent: Codable { let path: String; let size: Double; let mtime: Double; let mime: String; let text: String?; let binary: Bool; let sha: String?; let tooLarge: Bool? }
+struct FileContent: Codable { let path: String; let size: Double; let mtime: Double; let mime: String; let text: String?; let binary: Bool; let sha: String?; let tooLarge: Bool?; var version: String? = nil }
 struct SaveResult: Codable { let path: String?; let sha: String?; let error: String?; let currentSha: String?; let currentText: String? }
 struct SearchResult: Codable, Hashable { let path: String; let line: Int?; let text: String? }
 struct SearchResponse: Codable { let mode: String; let results: [SearchResult] }

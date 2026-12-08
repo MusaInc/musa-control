@@ -20,12 +20,26 @@ struct DesktopAppContentView: View {
         case .github:
             DesktopGitHubApp(tab: tab)
         case .browser:
-            DesktopBrowserApp(tab: tab)
+            if tab.engine.reviewingHistory { recordedActivity }
+            else { DesktopBrowserApp(tab: tab) }
         case .chat:
             DesktopChatApp(tab: tab)
         case .remoteDesktop:
-            DesktopRemoteApp(tab: tab)
+            if tab.engine.reviewingHistory { recordedActivity }
+            else { DesktopRemoteApp(tab: tab) }
         }
+    }
+
+    private var recordedActivity: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Recorded activity", systemImage: "clock").font(Theme.caption)
+            if let action = tab.engine.currentAction {
+                Text(action.title).font(Theme.label)
+                if case .openWeb(let url, _, _) = action.payload, let url {
+                    Text(url).font(Theme.monoSmall).textSelection(.enabled)
+                }
+            }
+        }.padding().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -41,6 +55,7 @@ extension AgentDesktopTab {
     /// else the configured project it started in.
     @MainActor func repoProjectId(_ app: AppModel) -> String? {
         let a = app.agent(sessionId)
+        if a?.workdir != nil { return a?.repo?.id }
         if let r = a?.repo { return r.id }
         if let p = a?.project ?? projectId, let proj = app.project(p), !proj.isBuiltin, proj.git { return p }
         return nil
@@ -91,10 +106,10 @@ private struct DesktopCodeApp: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
 
-    @State private var mode: String = "live" // "live" | "manual"
+    private var mode: String { tab.codeMode }
     @State private var askingPath = false
     @State private var pathText = ""
-    private var files: FilesState { FilesState.shared }
+    private var files: FilesState { tab.files }
     private let root = Project.computerId
 
     private var agent: Agent? { app.agent(tab.sessionId) }
@@ -110,9 +125,10 @@ private struct DesktopCodeApp: View {
     var body: some View {
         VStack(spacing: 0) {
             AppToolbar {
-                AppModeSwitch(options: [("live", "Agent"), ("manual", "Edit")], selection: $mode)
+                AppModeSwitch(options: [("live", "Agent"), ("manual", "Edit")], selection: Bindable(tab).codeMode)
                     .onChange(of: mode) { _, next in
-                        if next == "manual" { syncCurrentFileToManualEditor() }
+                        if next == "manual", files.openPath[root] == nil { syncCurrentFileToManualEditor() }
+                        if next == "manual" { tab.takeManualControl() }
                     }
                 if mode == "manual", let open = files.openPath[root] {
                     Text(PathText.tilde(Project.computer.absolute(open), home: app.homePath))
@@ -144,7 +160,7 @@ private struct DesktopCodeApp: View {
                     Text("The agent is editing \(((tab.agentActiveFilePath ?? "this file") as NSString).lastPathComponent) right now. Saving may conflict; you'll be shown both versions.")
                         .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.text).lineLimit(2)
                     Spacer(minLength: 4)
-                    Button("Watch") { mode = "live"; tab.returnToAgentControl() }
+                    Button("Watch") { tab.codeMode = "live"; tab.returnToAgentControl() }
                         .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.accent).buttonStyle(.plain)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 6)
@@ -153,7 +169,7 @@ private struct DesktopCodeApp: View {
 
             if mode == "manual" {
                 if files.openPath[root] != nil {
-                    FileViewerPanel(projectId: root)
+                    FileViewerPanel(projectId: root, files: files)
                 } else {
                     EmptyNote(icon: "doc.text", text: "No file open", detail: "Open a file from Files, or tap ＋ to open any path.")
                 }
@@ -172,7 +188,7 @@ private struct DesktopCodeApp: View {
         } message: { Text("Any file your account can read on this machine.") }
         .onChange(of: files.openPath[root]) { old, new in
             // Opening a file elsewhere (Files) switches the editor to it.
-            if new != nil, new != old, tab.controlMode == .manual { mode = "manual" }
+            if new != nil, new != old, tab.controlMode == .manual { tab.codeMode = "manual" }
         }
     }
 
@@ -183,7 +199,7 @@ private struct DesktopCodeApp: View {
         guard let rel = Project.computer.relative(p) else { return }
         tab.takeManualControl()
         files.open(project: root, path: rel)
-        mode = "manual"
+        tab.codeMode = "manual"
     }
 
     private func syncCurrentFileToManualEditor() {
@@ -196,38 +212,159 @@ private struct DesktopCodeApp: View {
 
 // MARK: - 2. Terminal App (Agent Command Stream + Interactive Shell)
 
+private struct SessionListener: Decodable {
+    let port: Int
+    let process: String
+}
+
+private struct SessionPreviewMenu: View {
+    @Environment(AppModel.self) private var app
+    let tab: AgentDesktopTab
+    @State private var ports: [SessionListener] = []
+    @State private var error: String?
+
+    private func refresh() async {
+        do {
+            ports = try await app.client.get("/api/agents/\(tab.sessionId.pathSegment)/previews", as: [SessionListener].self)
+            error = nil
+        } catch { ports = []; self.error = error.localizedDescription }
+    }
+
+    private func open(_ listener: SessionListener) {
+        tab.openApp(.browser, userInitiated: true)
+        tab.browser.open("http://127.0.0.1:\(listener.port)/", by: .user)
+    }
+
+    var body: some View {
+        Group {
+            if ports.count == 1, let listener = ports.first {
+                Button { open(listener) } label: { Label("localhost:\(listener.port)", systemImage: "network") }
+            } else {
+                Menu {
+                    ForEach(ports, id: \.port) { listener in
+                        Button("\(listener.process) · localhost:\(listener.port)") { open(listener) }
+                    }
+                    if ports.isEmpty { Text(error ?? "No private preview detected") }
+                    Button("Refresh") { Task { await refresh() } }
+                } label: { Label("Previews", systemImage: "network") }
+            }
+        }
+        .task(id: tab.engine.terminalEntries.last?.id) { await refresh() }
+    }
+}
+
 private struct DesktopTerminalApp: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
-    @State private var mode: String = "stream" // "stream" | "ssh"
+    struct OutputFile: Decodable { let path: String; let directory: Bool }
+    @State private var outputFiles: [OutputFile] = []
+    private var selectedEntry: LiveTerminalEntry? {
+        if mode == "ssh" { return tab.engine.terminalEntries.last }
+        return tab.engine.terminalEntries.first { $0.id == tab.engine.activeTerminalEntryId }
+    }
+    @State private var searching = false
+    @State private var query = ""
+    @State private var searchResult = ""
+    private var mode: String { tab.terminalMode }
+    private var shell: TerminalSession { TerminalStore.shared.desktopSession(owner: tab.sessionId, gateway: app.client) }
 
     var body: some View {
         VStack(spacing: 0) {
             AppToolbar(dark: true) {
-                AppModeSwitch(options: [("stream", "Agent Commands"), ("ssh", "Shell")], selection: $mode, dark: true)
+                AppModeSwitch(options: [("stream", "Agent Commands"), ("ssh", "Shell")], selection: Bindable(tab).terminalMode, dark: true)
                     .onChange(of: mode) { _, next in
                         guard next == "ssh" else { return }
-                        // A shell opens where the agent is working.
-                        if TerminalStore.shared.sessions.isEmpty { TerminalStore.shared.newShell(directory: tab.workdir(app)) }
+                        tab.takeManualControl()
                     }
                 Spacer(minLength: 4)
+                if !outputFiles.isEmpty {
+                    Menu {
+                        ForEach(outputFiles, id: \.path) { file in
+                            Button(file.path) {
+                                if file.directory {
+                                    tab.openApp(.files, userInitiated: true)
+                                    tab.files.browsePath[Project.computerId] = Project.computer.relative(file.path)
+                                } else if let image = tab.engine.sessionImages.last(where: { $0.path == file.path }) {
+                                    tab.openApp(.photos, userInitiated: true)
+                                    tab.photosMode = "live"
+                                    tab.engine.activeImageId = image.id
+                                } else {
+                                    app.openFile(project: Project.computerId, path: file.path)
+                                }
+                            }
+                        }
+                    } label: { Image(systemName: "folder") }
+                    .accessibilityLabel("Open paths from command output")
+                }
+                SessionPreviewMenu(tab: tab).labelStyle(.iconOnly)
                 if mode == "ssh" {
-                    Button { TerminalStore.shared.newShell(directory: tab.workdir(app)) } label: {
-                        Label("New shell here", systemImage: "plus").font(.system(size: 11.5, weight: .medium))
+                    if let image = tab.engine.sessionImages.last {
+                        Button {
+                            tab.openApp(.photos, userInitiated: true)
+                            tab.photosMode = "live"
+                            tab.engine.activeImageId = image.id
+                        } label: { Label(image.title, systemImage: "photo").lineLimit(1) }
                     }
-                    .buttonStyle(.plain).foregroundStyle(Color.white.opacity(0.75))
-                    .help("New shell in \(PathText.tilde(tab.workdir(app), home: app.homePath))")
+                    Button { searching.toggle() } label: { Image(systemName: "magnifyingglass") }
+                        .keyboardShortcut("f", modifiers: .command)
+                        .accessibilityLabel("Find in scrollback")
+                    TerminalCopyMenu(session: shell)
                 }
             }
 
             if mode == "ssh" {
-                TerminalSectionView()
+                if searching {
+                    HStack {
+                        TextField("Find in scrollback", text: $query).onSubmit { find(next: true) }
+                        Text(searchResult).font(Theme.caption)
+                        Button { find(next: false) } label: { Image(systemName: "chevron.up") }
+                        Button { find(next: true) } label: { Image(systemName: "chevron.down") }
+                    }.padding(.horizontal, 8)
+                }
+                TerminalPane(session: shell)
+                    .onAppear {
+                        shell.onDesktopLink = { [weak tab, weak app] url in
+                            guard let tab, let app else { return }
+                            if ["https", "http"].contains(url.scheme?.lowercased() ?? "") {
+                                tab.openApp(.browser, userInitiated: true)
+                                tab.browser.open(url.absoluteString, by: .user)
+                            } else if url.isFileURL, let path = Project.computer.relative(url.path) {
+                                if let image = tab.engine.sessionImages.last(where: { $0.path == url.path }) {
+                                    tab.openApp(.photos, userInitiated: true)
+                                    tab.engine.activeImageId = image.id
+                                    tab.photosMode = "live"
+                                } else {
+                                    tab.files.open(project: Project.computerId, path: path)
+                                    tab.codeMode = "manual"
+                                    tab.openApp(.code, userInitiated: true)
+                                }
+                            }
+                        }
+                    }
             } else {
-                LiveTerminalStageView(engine: tab.engine, action: tab.engine.currentAction)
+                LiveTerminalStageView(engine: tab.engine, action: tab.engine.currentAction, revealImage: { item in
+                    tab.openApp(.photos, userInitiated: true)
+                    tab.photosMode = "live"
+                    tab.engine.activeImageId = item.id
+                })
             }
         }
         .background(Color(Theme.terminalBg))
+        .task(id: selectedEntry?.resultEventId) {
+            outputFiles = []
+            guard let id = selectedEntry?.resultEventId else { return }
+            let paths = try? await app.client.get("/api/agents/\(tab.sessionId.pathSegment)/commands/\(id)/files", as: [OutputFile].self)
+            if !Task.isCancelled { outputFiles = paths ?? [] }
+        }
     }
+    private func find(next: Bool) {
+        guard !query.isEmpty else { return }
+        let found = next ? shell.view.findNext(query) : shell.view.findPrevious(query)
+        searchResult = found ? "" : "No match"
+    }
+
+
+
 }
 
 // MARK: - 3. Files App (Finder-style browser for the whole machine)
@@ -235,7 +372,7 @@ private struct DesktopTerminalApp: View {
 private struct DesktopFilesApp: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
-    @State private var files = FilesState.shared
+    private var files: FilesState { tab.files }
     @State private var confirmClose = false
     private let root = Project.computerId
 
@@ -252,9 +389,9 @@ private struct DesktopFilesApp: View {
                               onBack: {
                     if files.unsaved.contains(root) { confirmClose = true } else { withAnimation(.snappy(duration: 0.22)) { files.close(project: root) } }
                 }) {
-                    FileBrowser(projectId: root)
+                    FileBrowser(projectId: root, files: files)
                 } detail: {
-                    FileViewerPanel(projectId: root)
+                    FileViewerPanel(projectId: root, files: files)
                 }
                 .environment(\.compactLayout, geo.size.width < 640)
             }
@@ -338,7 +475,7 @@ private struct DesktopFilesApp: View {
 private struct DesktopPhotosApp: View {
     @Environment(AppModel.self) private var app
     let tab: AgentDesktopTab
-    @State private var mode: String = "live" // "live" | "gallery"
+    private var mode: String { tab.photosMode }
 
     /// Captures of the repository the agent is in (all captures when none).
     private var galleryProject: String? {
@@ -350,7 +487,7 @@ private struct DesktopPhotosApp: View {
     var body: some View {
         VStack(spacing: 0) {
             AppToolbar {
-                AppModeSwitch(options: [("live", "This Session"), ("gallery", "All Captures")], selection: $mode)
+                AppModeSwitch(options: [("live", "This Session"), ("gallery", "All Captures")], selection: Bindable(tab).photosMode)
                 Spacer(minLength: 4)
                 if mode == "live", !tab.engine.sessionImages.isEmpty {
                     Text("\(tab.engine.sessionImages.count) image\(tab.engine.sessionImages.count == 1 ? "" : "s")")
@@ -464,10 +601,13 @@ private struct DesktopBrowserApp: View {
 
     private var browser: DesktopBrowserState { tab.browser }
     private var agentName: String { app.agent(tab.sessionId)?.agentName ?? "The agent" }
-    /// Dev-server previews belong to the configured project the agent is in.
-    private var projectId: String {
-        if let p = app.agent(tab.sessionId)?.project, let proj = app.project(p), !proj.isBuiltin { return p }
-        return ""
+    @State private var listeners: [SessionListener] = []
+    @State private var previewError: String?
+    private func refreshPreviews() async {
+        do {
+            listeners = try await app.client.get("/api/agents/\(tab.sessionId.pathSegment)/previews", as: [SessionListener].self)
+            previewError = nil
+        } catch { listeners = []; previewError = error.localizedDescription }
     }
 
     var body: some View {
@@ -496,6 +636,7 @@ private struct DesktopBrowserApp: View {
         }
         .background(Theme.bg)
         .onAppear { editing = browser.address }
+        .task(id: tab.sessionId) { await refreshPreviews() }
         .onChange(of: browser.address) { _, next in if !addressFocused { editing = next } }
         .onChange(of: controller.currentURL) { _, next in
             guard !addressFocused, let next else { return }
@@ -557,10 +698,10 @@ private struct DesktopBrowserApp: View {
                         }
                     }
                 }
-                if !projectId.isEmpty {
-                    Button { tab.takeManualControl(); browser.showingPreview = true } label: {
-                        Label("Project previews (dev servers)", systemImage: "play.rectangle")
-                    }
+                Button("Session previews") {
+                    tab.takeManualControl()
+                    browser.showingPreview = true
+                    Task { await refreshPreviews() }
                 }
                 if let u = controller.currentURL, u.scheme == "https" || u.scheme == "http" {
                     ShareLink(item: u) { Label("Share page", systemImage: "square.and.arrow.up") }
@@ -581,10 +722,10 @@ private struct DesktopBrowserApp: View {
 
     @ViewBuilder
     private var content: some View {
-        if browser.showingPreview && !projectId.isEmpty {
-            PreviewPanel(projectId: projectId)
+        if browser.showingPreview {
+            startPage
         } else if let url = browser.url {
-            BrowserPageView(url: url, token: browser.loadToken, controller: controller)
+            BrowserPageView(owner: tab.sessionId, webDataStore: tab.webDataStore, url: url, token: browser.loadToken, controller: controller)
         } else {
             startPage
         }
@@ -599,17 +740,13 @@ private struct DesktopBrowserApp: View {
                 Text("Pages \(agentName) fetches or navigates to appear here automatically. You can also browse documentation, sites and this project's running dev servers.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.textDim)
-                if !projectId.isEmpty {
-                    Button {
-                        tab.takeManualControl(); browser.showingPreview = true
-                    } label: {
-                        Label("Open project preview", systemImage: "play.rectangle.fill")
-                            .font(.system(size: 13, weight: .semibold))
+                ForEach(listeners, id: \.port) { listener in
+                    Button { go("http://127.0.0.1:\(listener.port)/") } label: {
+                        Label("\(listener.process) · localhost:\(listener.port)", systemImage: "play.rectangle")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
-                    .accessibilityIdentifier("browser.preview")
                 }
+                if let previewError { Text(previewError).font(Theme.caption) }
+                Button("Refresh session previews") { Task { await refreshPreviews() } }
                 if !tab.engine.webVisits.isEmpty {
                     Text("OPENED BY \(agentName.uppercased())")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -692,6 +829,8 @@ private struct DesktopBrowserApp: View {
 /// in-page navigation, back/forward and SwiftUI re-renders never reset the page.
 /// Local dev servers load through the gateway's authenticated mcpreview proxy.
 private struct BrowserPageView: UIViewRepresentable {
+    let owner: String
+    let webDataStore: WKWebsiteDataStore
     @Environment(AppModel.self) private var app
     let url: URL
     let token: Int
@@ -702,7 +841,8 @@ private struct BrowserPageView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.setURLSchemeHandler(PreviewSchemeHandler(client: app.client), forURLScheme: "mcpreview")
+        cfg.websiteDataStore = webDataStore
+        cfg.setURLSchemeHandler(PreviewSchemeHandler(client: app.client, owner: owner), forURLScheme: "mcpreview")
         cfg.allowsInlineMediaPlayback = true
         let w = WKWebView(frame: .zero, configuration: cfg)
         w.navigationDelegate = controller
@@ -730,8 +870,12 @@ private struct DesktopChatApp: View {
     var body: some View {
         GeometryReader { geo in
             if let agent = app.agent(tab.sessionId) {
-                AgentDetail(agent: agent, onBack: nil, embedded: true, approvalCap: max(130, geo.size.height * 0.42)).id(agent.id)
-                    .environment(\.compactLayout, geo.size.width < 600)
+                VStack(spacing: 0) {
+                    HStack { Spacer(); SessionPreviewMenu(tab: tab) }
+                        .font(Theme.caption).padding(.horizontal, 10)
+                    AgentDetail(agent: agent, onBack: nil, embedded: true, approvalCap: max(130, geo.size.height * 0.42)).id(agent.id)
+                        .environment(\.compactLayout, geo.size.width < 600)
+                }
             } else {
                 EmptyNote(
                     icon: "bubble.left.and.bubble.right",

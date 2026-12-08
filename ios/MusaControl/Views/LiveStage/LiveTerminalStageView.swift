@@ -8,11 +8,11 @@ struct LiveTerminalStageView: View {
     @Environment(AppModel.self) private var app
     let engine: LiveActivityEngine
     let action: LiveAction?
+    var revealImage: ((LiveImageItem) -> Void)? = nil
 
     @State private var typedCommand: String = ""
     @State private var typingTask: Task<Void, Never>? = nil
     @State private var tmuxScreenTail: String = ""
-    @State private var copiedNotice = false
     @State private var cursorVisible = true
     @State private var terminalImage: InspectionImage?
 
@@ -191,6 +191,12 @@ struct LiveTerminalStageView: View {
                         .background(Color.orange.opacity(0.16), in: Capsule())
                 }
 
+                if let ms = entry.durationMs {
+                    Text(String(format: "%.2f s", ms / 1000)).font(Theme.monoSmall)
+                }
+                if let cwd = entry.cwd {
+                    Text(cwd).font(Theme.monoSmall).lineLimit(1).truncationMode(.head)
+                }
                 if let desc = entry.description, !desc.isEmpty {
                     Text(desc)
                         .font(.system(size: 12))
@@ -206,18 +212,14 @@ struct LiveTerminalStageView: View {
             Spacer(minLength: 6)
 
             if let entry = activeEntry {
-                Button {
-                    let full = "$ \(entry.command)\n\(liveOutputText)"
-                    UIPasteboard.general.string = full
-                    copiedNotice = true
-                    Task {
-                        try? await Task.sleep(nanoseconds: 1_400_000_000)
-                        copiedNotice = false
-                    }
+                Menu {
+                    Button("Copy command") { UIPasteboard.general.string = entry.command }
+                    Button("Copy output") { UIPasteboard.general.string = liveOutputText }
+                    Button("Copy both") { UIPasteboard.general.string = "$ " + entry.command + "\n" + liveOutputText }
                 } label: {
-                    Label(copiedNotice ? "Copied" : "Copy", systemImage: copiedNotice ? "checkmark" : "doc.on.doc")
+                    Label("Copy", systemImage: "doc.on.doc")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(copiedNotice ? Theme.green : Color.white.opacity(0.8))
+                        .foregroundStyle(Color.white.opacity(0.8))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
                         .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
@@ -273,6 +275,7 @@ struct LiveTerminalStageView: View {
                                 if let request = item.request {
                                     let thumb = ImageRequest(path: request.path, query: request.query.merging(["w": "960"]) { _, width in width })
                                     AuthImage(path: thumb.path, query: thumb.query) {
+                                        if let revealImage { revealImage(item); return }
                                         terminalImage = InspectionImage(id: item.id, title: item.title, subtitle: Fmt.time(item.ts), apiPath: request.path, query: request.query)
                                     }
                                     .frame(maxWidth: 540, maxHeight: 340, alignment: .leading)

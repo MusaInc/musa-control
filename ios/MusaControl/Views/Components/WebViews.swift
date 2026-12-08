@@ -31,12 +31,14 @@ final class PreviewSchemeHandler: NSObject, WKURLSchemeHandler {
     let client: GatewayClient
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     var onConsole: ((String) -> Void)?
-    init(client: GatewayClient) { self.client = client }
+    let owner: String?
+    init(client: GatewayClient, owner: String? = nil) { self.client = client; self.owner = owner }
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let url = task.request.url, let port = url.host else { task.didFailWithError(URLError(.badURL)); return }
         let path = url.path.isEmpty ? "/" : url.path
-        var req = client.request(task.request.httpMethod ?? "GET", "/api/proxy/\(port)\(path.hasPrefix("/") ? path : "/" + path)", timeout: 60)
+        let prefix = owner.map { "/api/agents/" + $0.pathSegment } ?? "/api"
+        var req = client.request(task.request.httpMethod ?? "GET", "\(prefix)/proxy/\(port)\(path.hasPrefix("/") ? path : "/" + path)", timeout: 60)
         if let q = url.query, let u = req.url, var c = URLComponents(url: u, resolvingAgainstBaseURL: false) { c.percentEncodedQuery = q; req.url = c.url }
         req.httpBody = task.request.httpBody
         for (k, v) in task.request.allHTTPHeaderFields ?? [:] where !["Authorization", "Host"].contains(k) { req.setValue(v, forHTTPHeaderField: k) }

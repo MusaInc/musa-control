@@ -23,13 +23,22 @@ final class PinnedHostKeyValidator: NIOSSHClientServerAuthenticationDelegate {
 }
 
 enum SSHFailure: LocalizedError {
-    case notConfigured, hostKeyMismatch(String), closed
+    case notConfigured, hostKeyMismatch(String), refused(String), closed
     var errorDescription: String? {
         switch self {
         case .notConfigured: return "SSH isn't set up yet. Open Settings → SSH and install this \(Device.name)'s key."
         case .hostKeyMismatch(let fp): return "The server's SSH host key (\(fp)) doesn't match the pinned key. Connection refused."
+        case .refused(let reason): return reason
         case .closed: return "Connection closed"
         }
+    }
+}
+
+private final class DesktopTerminalView: SwiftTerm.TerminalView {
+    var reviewPaste: ((String) -> Void)?
+    override func paste(_ sender: Any?) {
+        if let value = UIPasteboard.general.string, let reviewPaste { reviewPaste(value) }
+        else { super.paste(sender) }
     }
 }
 
@@ -44,8 +53,12 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
     let id = UUID()
     let tmuxName: String
     let directory: String?
+    let owner: String?
+    private let gateway: GatewayClient?
     var title: String
     var state: State = .idle
+    @ObservationIgnored var onDesktopLink: ((URL) -> Void)?
+    var pendingPaste: String?
     var lastLatencyMs: Int?
     @ObservationIgnored let view: SwiftTerm.TerminalView
     @ObservationIgnored private var client: SSHClient?
@@ -55,12 +68,15 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
     @ObservationIgnored private var wantOpen = false
     @ObservationIgnored private var size = (cols: 120, rows: 36)
 
-    init(tmuxName: String, title: String? = nil, directory: String? = nil, fontSize: CGFloat = 13) {
+    init(tmuxName: String, title: String? = nil, directory: String? = nil, fontSize: CGFloat = 13, owner: String? = nil, gateway: GatewayClient? = nil) {
+        self.owner = owner
+        self.gateway = gateway
         self.tmuxName = tmuxName
         self.title = title ?? tmuxName
         self.directory = directory
-        self.view = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 500))
+        self.view = DesktopTerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 500))
         super.init()
+        (view as? DesktopTerminalView)?.reviewPaste = { [weak self] value in self?.pendingPaste = value }
         view.terminalDelegate = self
         view.font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         view.nativeBackgroundColor = Theme.terminalBg
@@ -96,7 +112,9 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
                 try await connectOnce()
                 attempt = 0
             } catch {
+                if Task.isCancelled { break }
                 lastError = error.localizedDescription
+                if case SSHFailure.refused = error { state = .failed(error.localizedDescription); wantOpen = false; break }
                 if case SSHFailure.hostKeyMismatch = error { state = .failed(error.localizedDescription); wantOpen = false; break }
                 if case SSHFailure.notConfigured = error { state = .failed(error.localizedDescription); wantOpen = false; break }
             }
@@ -107,22 +125,18 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
             view.feed(text: "\r\n\u{1b}[2m[connection lost — reconnecting in \(Int(delay)) s; your tmux session keeps running]\u{1b}[0m\r\n")
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
-        task = nil
+        if !Task.isCancelled { task = nil }
     }
     @ObservationIgnored private var lastError: String?
 
     /// Machines reached through the relay have no SSH from the iPad: the
     /// same tmux session is attached over the relay's WebSocket instead.
-    private func connectSocket(_ m: Machine) async throws {
-        guard let token = m.token else { throw SSHFailure.notConfigured }
-        let base: URL
-        if m.kind == .relay, let cid = m.cloudId { base = CloudAuth.machineBase(cid) }
-        else if let url = m.url { base = try HostedConnection.url(url) }
-        else { throw SSHFailure.notConfigured }
+    private func connectSocket(base: URL, token: String) async throws {
         let t0 = Date()
         var comps = URLComponents(url: base.appendingPathComponent("api/terminal/ws"), resolvingAgainstBaseURL: false)!
         comps.scheme = comps.scheme == "http" ? "ws" : "wss"
         var items = [URLQueryItem(name: "session", value: tmuxName), URLQueryItem(name: "cols", value: String(size.cols)), URLQueryItem(name: "rows", value: String(size.rows))]
+        if let owner { items.append(URLQueryItem(name: "owner", value: owner)) }
         if let directory { items.append(URLQueryItem(name: "dir", value: directory)) }
         comps.queryItems = items
         var req = URLRequest(url: comps.url!)
@@ -134,10 +148,26 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
         var first = true
         defer { if socket === task { socket = nil } }
         while true {
-            let msg = try await task.receive()
+            let msg: URLSessionWebSocketTask.Message
+            do { msg = try await task.receive() }
+            catch {
+                if task.closeCode == .policyViolation {
+                    let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                    throw SSHFailure.refused(reason == "Bad session name" ? "Update the VPS companion to use a session-owned shell." : (reason ?? "Session unavailable"))
+                }
+                throw error
+            }
+            try Task.checkCancellation()
+            guard socket === task else { throw SSHFailure.closed }
             if first { first = false; state = .connected; lastLatencyMs = Int(Date().timeIntervalSince(t0) * 1000) }
             switch msg {
-            case .data(let d): let bytes = [UInt8](d); term.feed(byteArray: bytes[...])
+            case .data(let data):
+                let bytes = await Task.detached { Array(data) }.value
+                for start in stride(from: 0, to: bytes.count, by: 16384) {
+                    try Task.checkCancellation()
+                    term.feed(byteArray: bytes[start..<min(start + 16384, bytes.count)])
+                    if start + 16384 < bytes.count { await Task.yield() }
+                }
             case .string(let s): term.feed(text: s)
             @unknown default: break
             }
@@ -145,7 +175,20 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
     }
 
     private func connectOnce() async throws {
-        if let m = MachineStore.active, m.usesSocketTerminal { try await connectSocket(m); return }
+        if let gateway, let token = gateway.token {
+            try await connectSocket(base: gateway.base, token: token)
+            return
+        }
+        if owner != nil { throw SSHFailure.notConfigured }
+        if let m = MachineStore.active, m.usesSocketTerminal {
+            guard let token = m.token else { throw SSHFailure.notConfigured }
+            let base: URL
+            if m.kind == .relay, let cid = m.cloudId { base = CloudAuth.machineBase(cid) }
+            else if let url = m.url { base = try HostedConnection.url(url) }
+            else { throw SSHFailure.notConfigured }
+            try await connectSocket(base: base, token: token)
+            return
+        }
         guard let s = SSHSettings.stored, s.keyInstalled, !s.pinnedFingerprints.isEmpty else { throw SSHFailure.notConfigured }
         let t0 = Date()
         let validator = PinnedHostKeyValidator(pins: s.pinnedFingerprints)
@@ -201,7 +244,7 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
     func copyRecentLines(_ limit: Int = 100) -> Int {
         let data = view.getTerminal().getBufferAsData()
         let text = String(decoding: data, as: UTF8.self)
-        var lines = text.split(separator: "\\n", omittingEmptySubsequences: false)
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false)
 
         while let last = lines.last,
               last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -210,7 +253,7 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
 
         let recent = lines.suffix(max(1, limit))
         guard !recent.isEmpty else { return 0 }
-        UIPasteboard.general.string = recent.joined(separator: "\\n")
+        UIPasteboard.general.string = recent.joined(separator: "\n")
         return recent.count
     }
 
@@ -233,7 +276,11 @@ final class TerminalSession: NSObject, Identifiable, TerminalViewDelegate {
     nonisolated func hostCurrentDirectoryUpdate(source: SwiftTerm.TerminalView, directory: String?) {}
     nonisolated func scrolled(source: SwiftTerm.TerminalView, position: Double) {}
     nonisolated func requestOpenLink(source: SwiftTerm.TerminalView, link: String, params: [String: String]) {
-        if let url = URL(string: link) { Task { @MainActor in await UIApplication.shared.open(url) } }
+        guard let url = URL(string: link) else { return }
+        Task { @MainActor in
+            if let onDesktopLink = self.onDesktopLink { onDesktopLink(url) }
+            else if self.owner == nil { await UIApplication.shared.open(url) }
+        }
     }
     nonisolated func bell(source: SwiftTerm.TerminalView) {}
     nonisolated func clipboardCopy(source: SwiftTerm.TerminalView, content: Data) {
@@ -285,6 +332,18 @@ final class TerminalStore {
         let s = TerminalSession(tmuxName: name, title: title, directory: directory, fontSize: fontSize)
         panelSessions[name] = s
         return s
+    }
+
+    func desktopSession(owner: String, gateway: GatewayClient) -> TerminalSession {
+        let key = "desktop/" + owner
+        if let existing = panelSessions[key] { return existing }
+        let terminal = TerminalSession(tmuxName: key, title: "Shell", fontSize: fontSize, owner: owner, gateway: gateway)
+        panelSessions[key] = terminal
+        return terminal
+    }
+
+    func forgetDesktop(_ owner: String) {
+        panelSessions.removeValue(forKey: "desktop/" + owner)?.close()
     }
 
     func releasePanel(_ name: String) {

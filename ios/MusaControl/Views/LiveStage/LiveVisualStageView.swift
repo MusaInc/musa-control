@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Photos
 
 /// Live Images & Visual Work Stage: automatically displays screenshots, renders,
 /// generated images and Visualiser artifacts with pinch-to-zoom, swipe navigation,
@@ -15,6 +16,8 @@ struct LiveVisualStageView: View {
     @State private var compareMode = false
     @State private var compareSplit: CGFloat = 0.5
     @State private var savedToast = false
+    @State private var exporting = false
+    @State private var exportError: String?
     @State private var fullScreenImage: UIImage? = nil
     @State private var shareImageItem: ShareableImage? = nil
 
@@ -35,7 +38,7 @@ struct LiveVisualStageView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if case .showVisual(let project, let path, let kind) = action?.payload, kind != "image" {
+            if engine.isFollowing, case .showVisual(let project, let path, let kind) = action?.payload, kind != "image" {
                 visualArtifactHeader(title: (path as NSString).lastPathComponent, kind: kind)
                 VisualItemView(
                     project: project,
@@ -64,8 +67,11 @@ struct LiveVisualStageView: View {
             FullScreenLiveImageModal(image: box.image, title: box.title)
         }
         .sheet(item: $shareImageItem) { item in
-            ActivityShareSheet(items: [item.image])
+            ActivityShareSheet(items: [item.file])
         }
+        .alert("Image export", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
+            Button("OK") { exportError = nil }
+        } message: { Text(exportError ?? "") }
     }
 
     // MARK: - Header
@@ -80,6 +86,10 @@ struct LiveVisualStageView: View {
                     .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Theme.text)
                     .lineLimit(1)
+                if let path = cur.path,
+                   let latest = images.last(where: { $0.path == path }), latest.id != cur.id {
+                    Button("Latest version") { engine.activeImageId = latest.id }.font(Theme.caption)
+                }
                 if let via = cur.via {
                     Text(via == "read" || via == "view" ? "Inspected" : "Generated")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -112,16 +122,11 @@ struct LiveVisualStageView: View {
 
             if let cur = activeImageItem, let uiImg = loadedImages[cur.id] {
                 IconButton(systemName: savedToast ? "checkmark.circle.fill" : "square.and.arrow.down", help: "Save to Photos", tint: savedToast ? Theme.green : Theme.textDim) {
-                    UIImageWriteToSavedPhotosAlbum(uiImg, nil, nil, nil)
-                    savedToast = true
-                    Task {
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        savedToast = false
-                    }
-                }
+                    Task { await export(cur, share: false) }
+                }.disabled(exporting)
                 IconButton(systemName: "square.and.arrow.up", help: "Share image", tint: Theme.textDim) {
-                    shareImageItem = ShareableImage(image: uiImg)
-                }
+                    Task { await export(cur, share: true) }
+                }.disabled(exporting)
                 IconButton(systemName: "arrow.up.left.and.arrow.down.right", help: "Full screen", tint: Theme.textDim) {
                     fullScreenImage = uiImg
                 }
@@ -179,9 +184,11 @@ struct LiveVisualStageView: View {
                                     failures[item.id] = nil
                                     retries[item.id, default: 0] += 1
                                 }
-                            } else {
-                                ProgressView()
-                            }
+                            } else if activeImageItem?.id == item.id, let preview = previewRequest(item) {
+                                RemoteImageContent(request: preview, showsRetry: false) { image in
+                                    Image(uiImage: image).resizable().scaledToFit()
+                                }.overlay(alignment: .bottomTrailing) { ProgressView().padding() }
+                            } else { ProgressView() }
                         }
                         .tag(item.id)
                         .task(id: "\(item.id)-\(activeImageItem?.id == item.id)-\(retries[item.id, default: 0])") {
@@ -241,6 +248,40 @@ struct LiveVisualStageView: View {
     }
 
     // MARK: - Image Loading
+
+    private func export(_ item: LiveImageItem, share: Bool) async {
+        guard !exporting else { return }
+        exporting = true
+        defer { exporting = false }
+        do {
+            let request: ImageRequest
+            if let original = item.request { request = original }
+            else if let project = item.projectId, let path = item.path {
+                request = ImageRequest(path: "/api/visuals/\(project.pathSegment)/file", query: ["path": path, "v": String(item.ts)])
+            } else { throw ImageLoadError.unreadable }
+            let download = try await app.client.downloadImage(request, reload: false)
+            defer { try? FileManager.default.removeItem(at: download) }
+            let name = ((item.path ?? item.title) as NSString).lastPathComponent
+            guard !["", "/", ".", ".."].contains(name) else { throw ImageLoadError.unreadable }
+            if share {
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                let file = folder.appendingPathComponent(name)
+                do { try FileManager.default.moveItem(at: download, to: file) }
+                catch { try? FileManager.default.removeItem(at: folder); throw error }
+                shareImageItem = ShareableImage(file: file)
+            } else {
+                try await PHPhotoLibrary.shared().performChanges {
+                    let options = PHAssetResourceCreationOptions()
+                    options.originalFilename = name
+                    PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: download, options: options)
+                }
+                savedToast = true
+                try? await Task.sleep(for: .seconds(1))
+                savedToast = false
+            }
+        } catch { exportError = error.localizedDescription }
+    }
 
     private func previewRequest(_ item: LiveImageItem) -> ImageRequest? {
         guard var request = item.request else { return nil }
@@ -360,9 +401,11 @@ private struct FullImageBox: Identifiable {
     let title: String
 }
 
-private struct ShareableImage: Identifiable {
+private final class ShareableImage: Identifiable {
     let id = UUID()
-    let image: UIImage
+    let file: URL
+    init(file: URL) { self.file = file }
+    deinit { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
 }
 
 private struct FullScreenLiveImageModal: View {

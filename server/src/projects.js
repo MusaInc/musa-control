@@ -165,7 +165,7 @@ export function createProjects(cfg) {
     if (!root) return null;
     const known = [...all().values()].find((p) => p.path === root);
     if (known) return known;
-    if (excluded.has(root)) return null;
+    // Discovery exclusions do not hide an explicitly visited checkout.
     const existing = [...adhoc.values()].find((p) => p.path === root);
     if (existing) return existing;
     let id = "repo-" + slug(path.basename(root));
@@ -181,7 +181,7 @@ export function createProjects(cfg) {
   function resolveInside(id, rel = "", { mustExist = true, allowSecret = false } = {}) {
     const p = get(id);
     const clean = String(rel || "").replace(/^\/+/, "");
-    if (clean.split("/").includes("..")) throw Object.assign(new Error("Path escapes the project"), { status: 400 });
+    if (id !== "root" && clean.split("/").includes("..")) throw Object.assign(new Error("Path escapes the project"), { status: 400 });
     const full = path.resolve(p.path, clean);
     if (!within(p.path, full)) throw Object.assign(new Error("Path escapes the project"), { status: 400 });
     if (!allowSecret && clean && isSecret(clean)) throw Object.assign(new Error("Secret files are not available through Musa Control"), { status: 403 });

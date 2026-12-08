@@ -4,6 +4,8 @@ import { pipeline } from "node:stream/promises";
 // and media loaded inside web views, the short-lived mc_web cookie.
 import http from "node:http";
 import net from "node:net";
+import { randomUUID } from "node:crypto";
+import { run } from "./exec.js";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -27,6 +29,7 @@ import { createGithub } from "./github.js";
 import { createSystem } from "./system.js";
 import { createPush } from "./push.js";
 import { createProviders } from "./providers.js";
+import { commandImageCwd } from "./image-paths.js";
 import { createTerminal } from "./terminal.js";
 import { createRelayLink } from "./relay-link.js";
 import { hasCommand, osName } from "./platform.js";
@@ -36,7 +39,7 @@ import { unifiedDiff } from "./diff.js";
 import * as tmux from "./tmux.js";
 import * as ssh from "./ssh.js";
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 export const RELAY_PUSH_TOKEN = "0".repeat(64); // the pseudo push device that stands for "the linked account"
 const WEB_DIR = new URL("../web/", import.meta.url).pathname;
 
@@ -244,7 +247,7 @@ export function createServer(overrides = {}) {
   // configured ones). The desktop uses it to follow an agent anywhere.
   route("GET", "/api/fs/locate", ({ q }) => {
     const raw = q.get("path") || projects.home.path;
-    const r = projects.resolveInside("root", raw, { mustExist: true });
+    const r = projects.resolveInside("root", raw, { mustExist: true, allowSecret: true });
     const isDir = fs.statSync(r.full).isDirectory();
     const repo = projects.repoFor(r.full);
     const proj = projects.forPath(r.full);
@@ -309,22 +312,36 @@ export function createServer(overrides = {}) {
   // Authenticated reverse proxy to a project's local dev server. Only ports
   // owned by a process running inside a project directory are reachable, so
   // infrastructure ports (CDP, Caddy admin, VNC, databases) never are.
-  async function previewPorts() {
-    const all = [...projects.all().values()];
-    return new Set((await system.listeningPorts()).filter((p) => p.port > 1024 && p.cwd && all.some((x) => p.cwd === x.path || p.cwd.startsWith(x.path + "/"))).map((p) => p.port));
+  async function sessionListeners(id, port) {
+    const listeners = (await system.listeningPorts({ port, includeCwd: false })).filter(p => p.port > 1024 && ["127.0.0.1", "[::1]", "::1"].includes(p.address));
+    const allowed = await Promise.all(listeners.map(p => agents.ownsListener(id, p.pid)));
+    return listeners.filter((p, index) => allowed[index]);
   }
-  let portCache = { at: 0, set: new Set() };
+  route("GET", "/api/agents/:id/previews", async ({ params }) =>
+    (await sessionListeners(decodeURIComponent(params.id))).map(({ port, process }) => ({ port, process })));
+
+  async function previewHost(id, port) {
+    if (id) {
+      const match = (await sessionListeners(decodeURIComponent(id), port)).find(p => p.port === port);
+      if (match) return match.address === "127.0.0.1" ? match.address : "::1";
+    } else {
+      const all = [...projects.all().values()];
+      const match = (await system.listeningPorts({ port })).find(p => p.port === port && port > 1024 && p.cwd &&
+        all.some(x => p.cwd === x.path || p.cwd.startsWith(x.path + "/")));
+      if (match && !await agents.isSessionProcess(match.pid)) return "127.0.0.1";
+    }
+    throw Object.assign(new Error("No eligible preview listener on that port"), { status: 403 });
+  }
   for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
-    route(method, "/api/proxy/:port/*", async ({ req, res, params }) => {
+    const proxy = async ({ req, res, params }) => {
       const port = Number(params.port);
-      if (Date.now() - portCache.at > 5000) portCache = { at: Date.now(), set: await previewPorts() };
-      if (!portCache.set.has(port)) throw Object.assign(new Error("That port isn't a project dev server"), { status: 403 });
+      const host = await previewHost(params.id, port);
       const qs = new URL(req.url, "http://x").search;
-      const headers = { ...req.headers, host: `127.0.0.1:${port}` };
+      const headers = { ...req.headers, host: `localhost:${port}` };
       for (const h of ["authorization", "connection", "upgrade", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "origin", "referer", "cookie"]) delete headers[h];
       if (req.headers["x-mc-cookie"]) { headers.cookie = req.headers["x-mc-cookie"]; delete headers["x-mc-cookie"]; }
       await new Promise((resolve) => {
-        const up = http.request({ host: "127.0.0.1", port, method: req.method, path: "/" + (params.rest || "") + qs, headers }, (r) => {
+        const up = http.request({ host, port, method: req.method, path: "/" + (params.rest || "") + qs, headers }, (r) => {
           const h = { ...r.headers };
           delete h["content-security-policy"]; delete h["x-frame-options"];
           if (h["set-cookie"]) { h["x-mc-set-cookie"] = h["set-cookie"].join("\n"); delete h["set-cookie"]; }
@@ -334,7 +351,9 @@ export function createServer(overrides = {}) {
         up.on("error", (e) => { if (!res.headersSent) json(res, 502, { error: `Dev server on ${port} didn't answer: ${e.message}` }); resolve(); });
         req.pipe(up);
       });
-    }, { raw: true, cookie: true });
+    };
+    route(method, "/api/proxy/:port/*", proxy, { raw: true, cookie: true });
+    route(method, "/api/agents/:id/proxy/:port/*", proxy, { raw: true });
   }
 
   // ---------- builds + CI ----------
@@ -361,6 +380,34 @@ export function createServer(overrides = {}) {
   route("GET", "/api/agents/:id", ({ params }) => agents.get(decodeURIComponent(params.id)));
   route("PATCH", "/api/agents/:id", ({ params, body }) => agents.updateMeta(decodeURIComponent(params.id), body));
   route("GET", "/api/agents/:id/screen", ({ params, q }) => agents.screen(decodeURIComponent(params.id), { ansi: q.get("ansi") !== "0", lines: Math.min(+q.get("lines") || 200, 3000) }));
+  route("GET", "/api/agents/:id/commands/:event/files", async ({ params }) => {
+    const row = db.raw.prepare("SELECT detail FROM events WHERE id=? AND session=? AND kind IN ('terminal.command','agent.command','agent.command_done','agent.command_failed','agent.test','agent.git')")
+      .get(Number(params.event), decodeURIComponent(params.id));
+    if (!row) return [];
+    const detail = JSON.parse(row.detail);
+    const cwd = commandImageCwd(detail.command, detail.cwd);
+    const candidates = new Set();
+    const lines = String(detail.output || "").slice(-24576).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").split(/\r?\n/);
+    for (const line of lines.reverse()) {
+      if (candidates.size >= 48) break;
+      const clean = line.trim();
+      if (!clean || clean.length > 1024) continue;
+      candidates.add(clean);
+      for (const match of clean.matchAll(/["']([^"'\n]+)["']|(?:^|\s)((?:\.{0,2}\/|~\/)[^\s"']+)/g)) {
+        candidates.add(match[1] || match[2]);
+      }
+    }
+    const files = new Map();
+    await Promise.all([...candidates].slice(0, 48).map(async value => {
+      if (value.includes("\0") || (!path.isAbsolute(value) && !cwd)) return;
+      const file = value.startsWith("~/") ? path.join(cfg.home, value.slice(2)) : path.resolve(cwd || "/", value);
+      try {
+        const stat = await fsp.stat(file);
+        if (stat.isFile() || stat.isDirectory()) files.set(file, { path: file, directory: stat.isDirectory() });
+      } catch {}
+    }));
+    return [...files.values()].sort((a, b) => a.path.localeCompare(b.path));
+  });
   route("GET", "/api/agents/:id/timeline", ({ params, q }) => {
     const id = decodeURIComponent(params.id);
     const limit = Math.min(Number(q.get("limit")) || 300, 1000);
@@ -369,21 +416,7 @@ export function createServer(overrides = {}) {
     }).map((event) => event.kind === "screenshot.new" && event.detail.source === "antigravity"
       ? { ...event, kind: "agent.image" }
       : event);
-    // Merge project-scoped visual outputs & build events that occurred during this session's window
-    // so Python visualisations, generated artifacts and builds appear chronologically in the conversation.
-    let agent = null;
-    try { agent = agents.get(id); } catch {}
-    if (!agent?.project) return sessionEvents;
-    const minTs = sessionEvents.length ? Math.min(sessionEvents[0].ts, agent.startedAt || sessionEvents[0].ts) - 60_000 : (agent.startedAt ? agent.startedAt - 60_000 : 0);
-    const maxTs = Math.max(agent.lastActivity || 0, sessionEvents.at(-1)?.ts || 0) + 5 * 60_000;
-    if (!minTs) return sessionEvents;
-    const extras = events.query({
-      project: agent.project, kinds: ["visual.output", "build.started", "build.finished", "build.cancelled"],
-      before: q.get("before"), after: q.get("after"), limit: 100,
-    }).filter((e) => !e.session && e.ts >= minTs && e.ts <= maxTs);
-    if (!extras.length) return sessionEvents;
-    const seen = new Set(sessionEvents.map((e) => e.id));
-    return [...sessionEvents, ...extras.filter((e) => !seen.has(e.id))].sort((a, b) => a.ts - b.ts || (a.id || 0) - (b.id || 0)).slice(-limit);
+    return sessionEvents;
   });
   route("POST", "/api/agents/:id/send", ({ params, body }) => agents.send(decodeURIComponent(params.id), String(body.text || ""), { attachments: Array.isArray(body.attachments) ? body.attachments : [] }));
   route("POST", "/api/agents/:id/queue", ({ params, body }) => agents.queueMessage(decodeURIComponent(params.id), String(body.text || ""), Array.isArray(body.attachments) ? body.attachments : []));
@@ -392,6 +425,17 @@ export function createServer(overrides = {}) {
   route("POST", "/api/agents/:id/interrupt", ({ params }) => agents.interrupt(decodeURIComponent(params.id)));
   route("POST", "/api/agents/:id/pause", ({ params }) => agents.pause(decodeURIComponent(params.id)));
   route("POST", "/api/agents/:id/resume", ({ params }) => agents.resume(decodeURIComponent(params.id)));
+  route("POST", "/api/agents/:id/worktrees", async ({ params, body }) => {
+    const session = agents.get(decodeURIComponent(params.id));
+    if (!session.repo?.path || body.checkout !== session.repo.path)
+      throw Object.assign(new Error("The session changed repositories. Check its current checkout."), { status: 409 });
+    const parent = path.join(projects.home.path, ".local", "share", "musa-control", "worktrees");
+    await fsp.mkdir(parent, { recursive: true, mode: 0o700 });
+    const directory = path.join(parent, randomUUID());
+    const result = await run("git", ["-C", session.repo.path, "worktree", "add", "--detach", directory, "HEAD"]);
+    if (result.code !== 0) throw Object.assign(new Error(result.stderr.trim() || "Could not create worktree"), { status: 422 });
+    return { path: directory };
+  });
   route("POST", "/api/agents/:id/end", ({ params, body }) => { confirm(body, "end"); return agents.end(decodeURIComponent(params.id)); });
   route("POST", "/api/attachments", async ({ q, req }) => agents.attachFile(q.get("project") || "home", q.get("name"), await readBody(req, 60 * 1024 * 1024)), { raw: true });
 
@@ -586,17 +630,29 @@ export function createServer(overrides = {}) {
     const pathname = url.pathname.replace(/^\/control(?=\/)/, "");
     const device = auth.authenticate(req, { allowCookie: true });
     if (pathname === "/api/terminal/ws" && device) {
-      return wss.handleUpgrade(req, socket, head, (ws) => { guardSocket(ws, req); terminal.attach(ws, { session: url.searchParams.get("session"), project: url.searchParams.get("project"), dir: url.searchParams.get("dir"), cols: url.searchParams.get("cols"), rows: url.searchParams.get("rows"), device }); });
+      return wss.handleUpgrade(req, socket, head, async (ws) => {
+        guardSocket(ws, req);
+        try {
+          const owner = url.searchParams.get("owner");
+          const session = owner ? await agents.desktopShell(owner) : url.searchParams.get("session");
+          if (!owner && session?.startsWith("mc-desktop-")) throw new Error("Session owner required");
+          if (ws.readyState === 1) terminal.attach(ws, { session, attachOnly: Boolean(owner),
+            project: url.searchParams.get("project"), dir: url.searchParams.get("dir"),
+            cols: url.searchParams.get("cols"), rows: url.searchParams.get("rows"), device });
+        } catch (error) { ws.close(1008, error.message.slice(0, 100)); }
+      });
     }
     // WebSocket reverse proxy for validated project dev servers (Vite/Next HMR, live apps).
-    const pm = pathname.match(/^\/api\/proxy\/(\d{2,5})(\/.*)?$/);
+    const pm = pathname.match(/^\/api\/(?:agents\/([^/]+)\/)?proxy\/(\d{2,5})(\/.*)?$/);
     if (pm && device) {
-      const port = Number(pm[1]);
-      const targetPath = (pm[2] || "/") + url.search;
+      const port = Number(pm[2]);
+      const targetPath = (pm[3] || "/") + url.search;
       (async () => {
-        if (Date.now() - portCache.at > 5000) portCache = { at: Date.now(), set: await previewPorts() };
-        if (!portCache.set.has(port)) { socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return socket.destroy(); }
-        const upstream = net.connect(port, "127.0.0.1", () => {
+        let host;
+        try { host = await previewHost(pm[1], port); } catch {
+          socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return socket.destroy();
+        }
+        const upstream = net.connect(port, host, () => {
           const skip = new Set(["authorization", "cookie", "host", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]);
           const hdrs = [`${req.method} ${targetPath} HTTP/1.1`, `Host: 127.0.0.1:${port}`];
           for (let i = 0; i < req.rawHeaders.length; i += 2) {

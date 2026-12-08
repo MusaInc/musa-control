@@ -549,21 +549,17 @@ struct AgentTimeline: View {
     @Environment(\.compactLayout) private var compact
     @State private var loaded = false
 
+    @State private var moreHistory = false
+    @State private var fetchingEarlier = false
+    @State private var historyError: String?
+
     var merged: [TimelineEvent] {
         var seen = Set<String>()
-        let live = app.liveEvents.filter { ev in
-            if ev.session == agent.id { return true }
-            if ev.session == nil, let p = agent.project, ev.project == p,
-               ev.kind == "visual.output" || Feed.isBuild(ev) {
-                return agent.isLive
-            }
-            return false
-        }
+        let live = app.liveEvents.filter { $0.session == agent.id }
         return (events + live)
             .filter { seen.insert($0.stableId).inserted }
             .sorted { $0.ts < $1.ts }
-            .suffix(600)
-            .map { $0 }
+
     }
 
     private func runningCommandId(in items: [TimelineEvent]) -> String? {
@@ -631,6 +627,12 @@ struct AgentTimeline: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
+                    if moreHistory {
+                        Button(fetchingEarlier ? "Loading…" : "Earlier conversation") {
+                            Task { await loadEarlier() }
+                        }.disabled(fetchingEarlier)
+                    }
+                    if let historyError { Text(historyError).font(Theme.caption) }
                     ForEach(feed) { entry in
                         FeedEntryView(
                             entry: entry,
@@ -700,10 +702,35 @@ struct AgentTimeline: View {
         .onChange(of: scenePhase) { _, p in if p == .active { Task { await reload() } } }
     }
 
+    private func loadEarlier() async {
+        guard !fetchingEarlier, let before = events.compactMap(\.id).min() else { return }
+        fetchingEarlier = true
+        following = false
+        defer { fetchingEarlier = false }
+        do {
+            let page = try await app.client.get("/api/agents/\(agent.id.pathSegment)/timeline",
+                ["limit": "500", "before": String(before)], as: [TimelineEvent].self)
+            events.insert(contentsOf: page, at: 0)
+            moreHistory = page.count == 500
+            historyError = nil
+        } catch { historyError = error.localizedDescription }
+    }
+
     func reload() async {
-        if let e = try? await app.client.get("/api/agents/\(agent.id.pathSegment)/timeline", ["limit": "500"], as: [TimelineEvent].self) {
-            events = e
-        }
+        var after = events.compactMap(\.id).max()
+        do {
+            repeat {
+                let page = try await app.client.get("/api/agents/\(agent.id.pathSegment)/timeline",
+                    ["limit": "500", "after": after.map(String.init)], as: [TimelineEvent].self)
+                guard !Task.isCancelled else { return }
+                let existing = Set(events.map(\.stableId))
+                events.append(contentsOf: page.filter { !existing.contains($0.stableId) })
+                if after == nil { moreHistory = page.count == 500; break }
+                guard page.count == 500, let next = page.compactMap(\.id).max(), next != after else { break }
+                after = next
+            } while !Task.isCancelled
+            historyError = nil
+        } catch { historyError = error.localizedDescription }
         loaded = true
     }
 }

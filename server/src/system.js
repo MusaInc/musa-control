@@ -34,7 +34,7 @@ export function createSystem(cfg, events) {
     return snap;
   }
 
-  const listeningPorts = () => platform.listeningPorts();
+  const listeningPorts = options => platform.listeningPorts(options);
 
   return { snapshot, listeningPorts };
 }

@@ -11,8 +11,6 @@ struct RootView: View {
         Group {
             if app.phase == .unpaired {
                 WelcomeView()
-            } else if Device.isPhone {
-                PhoneShell()
             } else {
                 MultiAgentDesktopShell()
             }

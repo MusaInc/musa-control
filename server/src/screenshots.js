@@ -164,7 +164,7 @@ export function createScreenshots(cfg, db, projects, events) {
     version.run(row.id, file);
     const event = events.emit({
       kind: "screenshot.new", project: row.project, session: row.session, ts: row.ts, title: `${existing ? "Updated" : "New"} image ${path.basename(real)}`,
-      detail: { id: row.id, path: real, width, height, source: row.source, version: file },
+      detail: { id: row.id, path: real, width, height, source: row.source, ...(meta.commandRef ? { commandRef: meta.commandRef } : {}), version: file },
       dedupe: `shot:${row.id}:${file}:${row.session || ""}`,
     });
     if (event?.id) link.run(event.id, file);

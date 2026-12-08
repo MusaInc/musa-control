@@ -54,6 +54,12 @@ export async function restoreSize(name, width, height) {
 
 export async function hasSession(name) { return (await run("tmux", ["has-session", "-t", check(name)])).code === 0; }
 
+export async function confirmGone(name) {
+  const result = await run("tmux", ["has-session", "-t", "=" + check(name)]);
+  if (result.code === 0) return false;
+  return /can.t find session|no server running|no such file or directory|connection refused/i.test(result.stderr);
+}
+
 export async function capture(target, { lines = 60, ansi = false } = {}) {
   const args = ["capture-pane", "-p", "-J", "-t", check(target), "-S", `-${Math.min(Math.max(+lines || 60, 1), 5000)}`];
   if (ansi) args.splice(2, 0, "-e");
