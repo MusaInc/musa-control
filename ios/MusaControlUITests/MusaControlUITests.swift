@@ -117,6 +117,24 @@ final class MusaControlUITests: XCTestCase {
         snap(app, "workflow-6-following-again")
     }
 
+    func testRepeatedDesktopSwitches() {
+        let app = launch(extra: ["-noLive"])
+        let first = el(app, "tab.claude:sample-1")
+        let second = el(app, "tab.claude:sample-6")
+        XCTAssertTrue(second.waitForExistence(timeout: 10))
+        second.tap()
+        first.tap()
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+        measure(metrics: [XCTClockMetric(), XCTMemoryMetric(application: app)], options: options) {
+            for _ in 0..<5 {
+                second.tap()
+                first.tap()
+            }
+        }
+        XCTAssertTrue(el(app, "desktop.shell").exists)
+    }
+
     /// + opens a session with no project: only agent and model, then a fresh tab
     /// whose chat header stays on one line (it used to wrap letter by letter).
     func testNewTabNeedsNoProject() {

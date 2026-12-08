@@ -633,3 +633,20 @@ final class DesktopWindowAndPathTests: XCTestCase {
         XCTAssertEqual(a.repo?.github, "org/x")
     }
 }
+
+final class TerminalBurstTests: XCTestCase {
+    @MainActor
+    func testScrollbackUnderSustainedANSIOutput() {
+        let session = TerminalSession(tmuxName: "performance")
+        let bytes = Array(String(repeating: "\u{1B}[32mbuild completed\u{1B}[0m\r\n", count: 8000).utf8)
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+        measure(metrics: [XCTClockMetric(), XCTMemoryMetric()], options: options) {
+            for start in stride(from: 0, to: bytes.count, by: 16384) {
+                session.view.feed(byteArray: bytes[start..<min(start + 16384, bytes.count)])
+            }
+        }
+        let visible = String(decoding: session.view.getTerminal().getBufferAsData(), as: UTF8.self)
+        XCTAssertTrue(visible.contains("build completed"))
+    }
+}
