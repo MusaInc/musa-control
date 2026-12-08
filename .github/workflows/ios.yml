@@ -123,10 +123,18 @@ jobs:
             for t in "${T[@]}"; do t=$(echo "$t" | xargs); case "$t" in MusaControlUITests/*) sel+=("-only-testing:MusaControlUITests/$t");; esac; done
             [ ${#sel[@]} -gt 0 ] || { echo "No iPad UI tests selected"; exit 0; }
           fi
+          # Hang watcher: when the app sits on the CPU (a busy main thread),
+          # sample its stacks so a freeze shows where it is stuck.
+          ( n=0; while sleep 4; do
+              pid=$(pgrep -x MusaControl | head -1); [ -n "$pid" ] || continue
+              cpu=$(ps -o %cpu= -p "$pid" | xargs | cut -d. -f1); [ -n "$cpu" ] || continue
+              if [ "$cpu" -ge 85 ] && [ $n -lt 6 ]; then n=$((n+1)); echo "$(date +%T) cpu=$cpu" >> build/hang-$n.txt; sample "$pid" 3 -mayDie >> build/hang-$n.txt 2>&1 || true; fi
+            done ) & watcher=$!
           xcodebuild test -project MusaControl.xcodeproj -scheme MusaControl -skipPackagePluginValidation -skipMacroValidation \
             -destination "id=$SIM" "${sel[@]}" \
             -resultBundlePath build/ui.xcresult CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/ui.log \
             | awk '/error:|\*\* |Test Case .*(passed|failed)|Executed [0-9]/ && n++ < 300'
+          kill $watcher 2>/dev/null || true
 
       - name: iPhone UI tests (tab bar, list → detail navigation, every section)
         if: github.event_name != 'workflow_dispatch' || inputs.ui_tests
@@ -163,6 +171,7 @@ jobs:
           path: |
             ios/build/screens
             ios/build/*.log
+            ios/build/hang-*.txt
           retention-days: 14
 
   testflight:
