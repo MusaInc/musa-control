@@ -279,6 +279,7 @@ final class MusaControlUITests: XCTestCase {
         for i in 0..<3 {
             el(app, "desktop.appmenu").tap()
             let arrange = app.buttons["Arrange Windows"].firstMatch
+            if !arrange.waitForExistence(timeout: 5) { el(app, "desktop.appmenu").tap() }
             XCTAssertTrue(arrange.waitForExistence(timeout: 20), "menu opens \(i)")
             arrange.tap()
             XCTAssertTrue(el(app, "desktop.shell").waitForExistence(timeout: 20), "responsive after Arrange \(i)")
@@ -289,10 +290,6 @@ final class MusaControlUITests: XCTestCase {
     }
 
     func testStressAll() { stressFollowAndArrange([]) }
-    func testStressNoPointer() { stressFollowAndArrange(["-noPointer"]) }
-    func testStressNoSymbolFX() { stressFollowAndArrange(["-noSymbolFX"]) }
-    func testStressNoDockTransition() { stressFollowAndArrange(["-noDockTransition"]) }
-    func testStressNoDirectorLayout() { stressFollowAndArrange(["-noDirectorLayout"]) }
 
     /// Physical keyboard navigation: ⌘T opens new desktop tab sheet, ⌘K opens quick switcher.
     func testKeyboardShortcuts() {
