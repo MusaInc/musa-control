@@ -37,6 +37,8 @@ rl.on("line", (line) => {
       if (verb === "cd") content.push({ type: "tool_use", id: "c" + n, name: "Bash", input: { command: "cd " + arg + " && ls", description: "List" } });
     }
     send({ type: "assistant", uuid: "u" + n, message: { model: "claude-sonnet-4-6", content } });
+    send({ type: "user", message: { content: content.filter(block => block.type === "tool_use")
+      .map(block => ({ type: "tool_result", tool_use_id: block.id, content: "Completed", is_error: false })) } });
     send({ type: "result", is_error: false, duration_ms: 50, result: "Done" });
   }
 });
