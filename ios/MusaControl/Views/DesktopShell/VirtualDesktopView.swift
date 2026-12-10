@@ -11,6 +11,7 @@ struct VirtualDesktopView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var worktreeError: String?
     @State private var creatingWorktree = false
+    @State private var showsDesktopMenu = false
     @State private var canvasSize: CGSize = CGSize(width: 1100, height: 740)
 
     private var agent: Agent? { app.agent(tab.sessionId) }
@@ -80,7 +81,7 @@ struct VirtualDesktopView: View {
         HStack(spacing: 10) {
             appMenu
 
-            if let placeText {
+            if !Device.isPhone, let placeText {
                 HStack(spacing: 4) {
                     Image(systemName: agent?.repo != nil ? "arrow.triangle.branch" : "folder")
                         .font(.system(size: 10, weight: .semibold))
@@ -114,7 +115,7 @@ struct VirtualDesktopView: View {
 
             HStack(spacing: 4) {
                 FollowControl(tab: tab)
-                if tab.controlMode == .manual && !tab.engine.isReplaying { historyStepper }
+                if !Device.isPhone, tab.controlMode == .manual && !tab.engine.isReplaying { historyStepper }
                 menuBarButton("clock.arrow.circlepath", "Activity timeline", active: tab.showTimeline, id: "desktop.timeline") {
                     withAnimation(Motion.panel) { tab.showTimeline.toggle() }
                 }
@@ -127,7 +128,7 @@ struct VirtualDesktopView: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 34)
+        .frame(height: 40)
         .background(.bar)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 0.5) }
     }
@@ -137,7 +138,7 @@ struct VirtualDesktopView: View {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(active ? Theme.accent : Theme.textDim)
-                .frame(width: 30, height: 26)
+                .frame(width: 34, height: 32)
                 .background(active ? Theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .contentShape(Rectangle())
         }
@@ -149,52 +150,68 @@ struct VirtualDesktopView: View {
     }
 
     private var appMenu: some View {
-        Menu {
-            ForEach(DesktopAppKind.allCases) { kind in
-                Button {
-                    withAnimation(Motion.window) { tab.openApp(kind, userInitiated: true) }
-                } label: { Label(kind.title, systemImage: kind.icon) }
-            }
-            Divider()
-            Button {
-                withAnimation(Motion.snap) { tab.arrangeWindows() }
-            } label: { Label("Arrange Windows", systemImage: "rectangle.3.group") }
-            Button {
-                withAnimation(Motion.overview) { tab.showOverview = true }
-            } label: { Label("Show All Windows", systemImage: "square.grid.2x2") }
-            Button { tab.autoArrange.toggle() } label: {
-                Label("Arrange for the Agent's Work", systemImage: tab.autoArrange ? "checkmark" : "wand.and.rays")
-            }
-            Menu("Playback Speed") {
-                ForEach(PlaybackSpeed.allCases) { sp in
-                    Button { tab.engine.speed = sp } label: {
-                        if tab.engine.speed == sp { Label(sp.label, systemImage: "checkmark") } else { Text(sp.label) }
-                    }
-                }
-            }
-            Menu("Wallpaper") {
-                ForEach(DesktopWallpaper.allCases) { w in
-                    Button { tab.wallpaper = w } label: {
-                        if tab.wallpaper == w { Label(w.title, systemImage: "checkmark") } else { Text(w.title) }
-                    }
-                }
-            }
+        Button {
+            showsDesktopMenu.toggle()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: (tab.fullscreenApp ?? tab.focusedApp ?? .chat).icon)
-                    .font(.system(size: 11.5, weight: .semibold))
+                Image(systemName: "macwindow")
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(Theme.accent)
-                Text((tab.fullscreenApp ?? tab.focusedApp ?? .chat).title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
+                if !Device.isPhone {
+                    Text("Desktop").font(.system(size: 12, weight: .semibold))
+                }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8.5, weight: .bold))
                     .foregroundStyle(Theme.textFaint)
             }
+            .padding(.horizontal, 6)
+            .frame(minHeight: 34)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Desktop options")
         .accessibilityIdentifier("desktop.appmenu")
+        .popover(isPresented: $showsDesktopMenu, arrowEdge: .top) {
+            @Bindable var tab = tab
+            @Bindable var engine = tab.engine
+            VStack(alignment: .leading, spacing: 10) {
+                desktopMenuRow("Arrange Windows", icon: "rectangle.3.group") {
+                    withAnimation(Motion.snap) { tab.arrangeWindows() }
+                }
+                desktopMenuRow("Show All Windows", icon: "square.grid.2x2") {
+                    withAnimation(Motion.overview) { tab.showOverview = true }
+                }
+                Divider()
+                Toggle("Arrange for Agent Activity", isOn: $tab.autoArrange)
+                    .font(.system(size: 13, weight: .medium))
+                    .tint(Theme.accent)
+                Text("Playback speed").font(Theme.caption).foregroundStyle(Theme.textDim)
+                Picker("Playback Speed", selection: $engine.speed) {
+                    ForEach(PlaybackSpeed.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Picker("Wallpaper", selection: $tab.wallpaper) {
+                    ForEach(DesktopWallpaper.allCases) { Text($0.title).tag($0) }
+                }
+                .font(.system(size: 13, weight: .medium))
+            }
+            .padding(16)
+            .frame(width: 282)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func desktopMenuRow(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button {
+            showsDesktopMenu = false
+            action()
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.system(size: 13, weight: .medium))
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     /// One indicator: an approval request, else what the agent is doing now
@@ -313,10 +330,15 @@ struct VirtualDesktopView: View {
                 } else if Device.isPhone || size.width < 700 {
                     // Split View / Slide Over: too narrow for overlapping windows, so the
                     // focused app fills the space above the dock (the dock still switches).
-                    let kind = tab.focusedApp ?? .chat
                     VStack(spacing: 0) {
-                        DesktopAppContentView(kind: kind, tab: tab)
-                            .id(kind)
+                        Group {
+                            if tab.showOverview {
+                                compactOverview
+                            } else {
+                                let kind = tab.focusedApp ?? .chat
+                                DesktopAppContentView(kind: kind, tab: tab).id(kind)
+                            }
+                        }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Theme.bg)
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -395,7 +417,7 @@ struct VirtualDesktopView: View {
                     HStack {
                         Spacer()
                         ActivityTimelinePanel(tab: tab)
-                            .frame(width: min(360, size.width * 0.42))
+                            .frame(width: size.width < 700 ? max(1, size.width - 16) : min(360, size.width * 0.42))
                             .padding(.top, 8).padding(.trailing, 8).padding(.bottom, Self.dockReserve)
                     }
                     .zIndex(400_000)
@@ -403,7 +425,7 @@ struct VirtualDesktopView: View {
                 }
 
                 // The agent's pointer (never blocks real touches).
-                if tab.controlMode == .agent && tab.mouse.isVisible && !tab.showOverview && !DesktopDebug.noPointer {
+            if !Device.isPhone && size.width >= 700 && tab.controlMode == .agent && tab.mouse.isVisible && !tab.showOverview && !DesktopDebug.noPointer {
                     VirtualMouseOverlay(mouse: tab.mouse, canvasSize: area)
                         .zIndex(500_000)
                         .allowsHitTesting(false)
@@ -425,6 +447,40 @@ struct VirtualDesktopView: View {
             }
         }
         .clipped()
+    }
+
+    private var compactOverview: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Open windows").font(.headline)
+                Spacer()
+                Button("Done") { tab.showOverview = false }
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .accessibilityIdentifier("overview.done")
+            }
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 138), spacing: 10)], spacing: 10) {
+                    ForEach(tab.openWindowsSorted) { window in
+                        Button {
+                            tab.showOverview = false
+                            tab.focusWindow(window.id, userInitiated: true)
+                        } label: {
+                            HStack(spacing: 8) {
+                                AppGlyph(kind: window.id, size: 23)
+                                Text(window.id.title).font(Theme.caption)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(10)
+                            .frame(minHeight: 54)
+                            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("overview.\(window.id.rawValue)")
+                    }
+                }
+            }
+        }
+        .padding(16)
     }
 
     /// Windows open from, and minimize into, their dock icon.

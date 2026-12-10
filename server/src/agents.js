@@ -270,6 +270,12 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
   }
 
   function record(s, ev, { quiet }) {
+    if (["agent.read", "agent.edit"].includes(ev.kind) && typeof ev.detail?.path === "string" && ev.detail.path) {
+      const base = ev.detail.cwd || s.cwd || cfg.home;
+      const full = path.resolve(base, ev.detail.path.replace(/^~(?=$|\/)/, cfg.home));
+      ev = { ...ev, detail: { ...ev.detail, path: full },
+        follow: ev.follow ? { ...ev.follow, path: full } : ev.follow };
+    }
     if (ev.kind === "agent.image") {
       const { candidate, ...detail } = ev.detail;
       const cwd = detail.cwd || s.workdir || s.cwd;
@@ -295,7 +301,7 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
       if (!quiet) noteEdit(s, ev.detail?.path);
       if (p && watcher) { watcher.attribute(p.id, path.relative(p.path, ev.detail.path), s.key); if (!quiet) watcher.activate(p.id).catch(() => {}); }
     }
-    if (ev.kind.startsWith("agent.command") || ev.kind === "agent.test") s.counts.commands++;
+    if (["agent.command", "agent.git", "agent.test"].includes(ev.kind)) s.counts.commands++;
     if (ev.kind === "agent.error" || ev.kind === "agent.command_failed") s.counts.errors++;
     if (ev.kind === "agent.image") s.counts.images++;
     s.lastEvent = { kind: ev.kind, title: ev.title, ts: ev.ts, follow: ev.follow || null };
@@ -691,7 +697,9 @@ export function createAgents(cfg, db, projects, events, { watcher, screenshots, 
         const firstTurn = runner.send(prompt, attachments);
         if (agent === "gemini") {
           firstTurn.catch((err) => record(sessionObj, { kind: "agent.error", key: `launch-error:${id}`, title: err.message, detail: {} }, { quiet: false }));
-        } else await firstTurn;
+        } else await firstTurn.catch((err) => record(sessionObj, {
+          kind: "agent.error", key: `launch-error:${id}`, title: err.message, detail: {},
+        }, { quiet: false }));
       }
       if (startProject) watcher?.activate(startProject.id).catch(() => {});
       return { id, tmux: null, sessionKey: sessionObj.key, runtime: "structured" };

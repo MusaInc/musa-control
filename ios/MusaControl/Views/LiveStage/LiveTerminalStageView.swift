@@ -29,10 +29,6 @@ struct LiveTerminalStageView: View {
     private var liveOutputText: String {
         guard let entry = activeEntry else { return "" }
         if entry.isRunning {
-            if let sid = engine.activeSessionId ?? app.focusedAgent,
-               let streamed = app.streamingCommandOutput[sid], !streamed.isEmpty {
-                return streamed
-            }
             if !entry.output.isEmpty { return entry.output }
             if !tmuxScreenTail.isEmpty { return tmuxScreenTail }
         }
@@ -50,10 +46,6 @@ struct LiveTerminalStageView: View {
     private var isGenuineLiveStream: Bool {
         guard let entry = activeEntry else { return false }
         if !entry.isRunning { return false }
-        if let sid = engine.activeSessionId ?? app.focusedAgent,
-           let streamed = app.streamingCommandOutput[sid], !streamed.isEmpty {
-            return true
-        }
         return entry.origin == .liveStream
     }
 
@@ -89,6 +81,7 @@ struct LiveTerminalStageView: View {
                 ForEach(engine.terminalEntries.reversed()) { entry in
                     let selected = entry.id == activeEntry?.id
                     Button {
+                        engine.pauseFollowing()
                         engine.activeTerminalEntryId = entry.id
                     } label: {
                         HStack(spacing: 5) {
@@ -99,7 +92,7 @@ struct LiveTerminalStageView: View {
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .frame(minHeight: 34)
                         .background(selected ? Color.white.opacity(0.14) : Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain)

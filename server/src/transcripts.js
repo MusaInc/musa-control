@@ -65,6 +65,8 @@ export function parseClaudeLine(line, state = {}) {
               title: `${b.is_error ? "Failed" : "Finished"}: ${short(p.command, 120)}`, detail: { command: p.command, commandRef: b.tool_use_id, output: String(text || "").slice(-6000), ok: !b.is_error, test: p.test },
               follow: p.test ? { view: "tests" } : { view: "activity" } });
             out.push(...images);
+          } else if (p.kind === "edit" && !b.is_error) {
+            out.push({ ...p.event, ts });
           }
         }
       }
@@ -90,9 +92,10 @@ export function parseClaudeLine(line, state = {}) {
           const p = inp.file_path || inp.notebook_path;
           const edits = name === "Edit" ? [{ old: inp.old_string, new: inp.new_string }] : name === "MultiEdit" ? (inp.edits || []).map((x) => ({ old: x.old_string, new: x.new_string })) : null;
           const writtenContent = name === "Write" && typeof inp.content === "string" ? String(inp.content).slice(0, 24000) : null;
-          out.push({ kind: "agent.edit", key, ts, title: `${name === "Write" ? "Wrote" : "Edited"} ${p.split("/").pop()}`,
+          const event = { kind: "agent.edit", key, ts, title: `${name === "Write" ? "Wrote" : "Edited"} ${p.split("/").pop()}`,
             detail: { path: p, tool: name, change: name === "Write" ? "write" : "update", edits: edits?.slice(0, 20).map((x) => ({ old: String(x.old ?? "").slice(0, 6000), new: String(x.new ?? "").slice(0, 6000) })), ...(writtenContent != null ? { writtenContent } : {}), bytes: name === "Write" ? String(inp.content || "").length : null },
-            follow: { view: "diff", path: p } });
+            follow: { view: "diff", path: p } };
+          state.pending[b.id] = { kind: "edit", event };
         } else if (name === "Read" && inp.file_path) {
           if (localImagePath(inp.file_path)) out.push(...imageEvents([inp.file_path], key, ts, { via: "read", cwd: e.cwd || state.cwd }));
           else out.push({ kind: "agent.read", key, ts, persist: false, title: `Reading ${inp.file_path.split("/").pop()}`, detail: { path: inp.file_path, startLine: inp.offset || null, limit: inp.limit || null }, follow: { view: "file", path: inp.file_path } });

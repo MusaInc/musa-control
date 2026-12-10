@@ -173,10 +173,10 @@ private struct DesktopCodeApp: View {
                 } else {
                     EmptyNote(icon: "doc.text", text: "No file open", detail: "Open a file from Files, or tap ＋ to open any path.")
                 }
-            } else if tab.engine.activeSurface == .codeSearch {
-                LiveCodeSearchView(engine: tab.engine, action: tab.engine.currentAction)
+            } else if tab.engine.codeAction?.surface == .codeSearch {
+                LiveCodeSearchView(engine: tab.engine, action: tab.engine.codeAction)
             } else {
-                LiveCodeEditorView(engine: tab.engine, action: tab.engine.currentAction)
+                LiveCodeEditorView(engine: tab.engine, action: tab.engine.codeAction)
             }
         }
         .background(Theme.bg)

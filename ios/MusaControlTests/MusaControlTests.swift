@@ -800,4 +800,34 @@ final class ActivityDirectorTests: XCTestCase {
         XCTAssertFalse(e.isReplaying)
         XCTAssertEqual(e.historyIndex, 1)
     }
+
+    @MainActor
+    func testInterleavedCommandOutputTracksProviderReferences() {
+        let engine = LiveActivityEngine()
+        let session = "codex:parallel"
+        engine.activeSessionId = session
+        func event(_ id: Int, _ kind: String, _ reference: String, _ result: Bool? = nil) -> TimelineEvent {
+            var detail: [String: JSONValue] = ["command": .string("npm test"), "commandRef": .string(reference)]
+            if let result { detail["ok"] = .bool(result) }
+            return TimelineEvent(id: id, ts: Double(id), kind: kind, project: nil, session: session,
+                                 title: "npm test", detail: .object(detail), notify: 0)
+        }
+
+        engine.ingest(event(1, "agent.test", "first"))
+        engine.ingest(event(2, "agent.command", "second"))
+        engine.ingestCommandDelta(sessionId: session, reference: "first", delta: "first output")
+        engine.ingestCommandDelta(sessionId: session, reference: "second", delta: "second output")
+        engine.ingestCommandDelta(sessionId: "codex:other", reference: "first", delta: "other session")
+        engine.ingest(event(3, "agent.test", "first", true))
+
+        XCTAssertEqual(engine.terminalEntries.map(\.output), ["first output", "second output"])
+        XCTAssertEqual(engine.terminalEntries.map(\.isRunning), [false, true])
+        XCTAssertEqual(engine.activeTerminalEntryId, "1")
+        engine.catchUpInstantly()
+        XCTAssertEqual(engine.currentAction?.id, "3")
+        XCTAssertTrue(engine.isAtLatest)
+        engine.ingestCommandDelta(sessionId: session, reference: "third", delta: "early output")
+        engine.ingest(event(4, "agent.command", "third"))
+        XCTAssertEqual(engine.terminalEntries.last?.output, "early output")
+    }
 }

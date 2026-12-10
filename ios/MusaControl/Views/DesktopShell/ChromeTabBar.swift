@@ -42,32 +42,35 @@ struct ChromeTabBar: View {
                                 draggingTabId: $draggingTabId
                             ))
                     }
-
-                    // New Tab (+) button
-                    Button {
-                        showNewTabSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Theme.textDim)
-                            .frame(width: 28, height: 28)
-                            .background(Theme.hover.opacity(0.6), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .hoverEffect(.highlight)
-                    .padding(.leading, 4)
-                    .help("New agent tab (⌘T)")
-                    .accessibilityIdentifier("tab.new")
-                    .contextMenu {
-                        // Straight to a session, using each agent's remembered model.
-                        Button { quickOpen("claude") } label: { Label("New Claude Code Tab", systemImage: "sparkles") }
-                        Button { quickOpen("codex") } label: { Label("New Codex Tab", systemImage: "cpu") }
-                        Button { quickOpen("gemini") } label: { Label("New Gemini Tab", systemImage: "wand.and.stars") }
-                    }
                 }
                 .padding(.top, 5)
                 .padding(.trailing, 8)
             }
+
+            Button {
+                showNewTabSheet = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 38, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .help("New agent tab (⌘T)")
+            .accessibilityLabel("New agent tab")
+            .accessibilityIdentifier("tab.new")
+            .contextMenu {
+                Button { quickOpen("claude") } label: { Label("New Claude Code Tab", systemImage: "sparkles") }
+                Button { quickOpen("codex") } label: { Label("New Codex Tab", systemImage: "cpu") }
+                Button { quickOpen("gemini") } label: { Label("New Gemini Tab", systemImage: "wand.and.stars") }
+            }
+
+            IconButton(systemName: "magnifyingglass", help: "Find sessions and projects (⌘K)", tint: Theme.textDim) {
+                app.showSwitcher = true
+            }
+            .accessibilityIdentifier("desktop.switcher")
 
             Spacer(minLength: 8)
 
@@ -98,7 +101,7 @@ struct ChromeTabBar: View {
             }
             .padding(.trailing, 10)
         }
-        .frame(height: 42)
+        .frame(height: 46)
         .background(.bar)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 0.5) }
         .confirmationDialog(
@@ -183,11 +186,12 @@ struct ChromeTabBar: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(Theme.textFaint)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 22, height: 30)
+                        .contentShape(Rectangle())
                         .background(Color.primary.opacity(isActive ? 0.08 : 0.0), in: Circle())
                 }
                 .buttonStyle(.plain)
-                .help("Close tab & end session")
+                .help(tab.ownsSession ? "Close tab and end session" : "Close viewer tab")
             }
         }
         .padding(.horizontal, 10)
@@ -245,7 +249,7 @@ struct ChromeTabBar: View {
 
             Button(role: .destructive) {
                 requestClose(tab)
-            } label: { Label("Close Tab & End Session", systemImage: "xmark.circle") }
+            } label: { Label(tab.ownsSession ? "Close Tab & End Session" : "Close Viewer Tab", systemImage: "xmark.circle") }
         }
         .accessibilityIdentifier("tab.\(tab.id)")
     }
@@ -264,7 +268,7 @@ struct ChromeTabBar: View {
 
     private func requestClose(_ tab: AgentDesktopTab) {
         let agent = app.agent(tab.sessionId)
-        if agent?.isLive == true || tab.terminalMode == "ssh" {
+        if tab.ownsSession && (agent?.isLive == true || tab.terminalMode == "ssh") {
             closingTab = tab
         } else {
             Task { await performStrictClose(tab) }
@@ -272,7 +276,7 @@ struct ChromeTabBar: View {
     }
 
     private func performStrictClose(_ tab: AgentDesktopTab) async {
-        closingInProgress.insert(tab.id)
+        guard closingInProgress.insert(tab.id).inserted else { return }
         defer { closingInProgress.remove(tab.id) }
 
         do {

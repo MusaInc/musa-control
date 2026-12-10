@@ -320,13 +320,13 @@ struct LiveCodeEditorView: View {
         switch action.payload {
         case .openFile(let project, let path, let startLine, _):
             activeFilePath = path
-            activeProjectId = project ?? app.locate(path)?.project.id ?? app.activeProjectId
+            activeProjectId = project ?? app.locate(path)?.project.id ?? (path.hasPrefix("/") ? Project.computerId : nil)
             isReconstructed = false
             await loadFileForReading(projectId: activeProjectId, path: path, startLine: startLine)
 
         case .editFile(let project, let path, let diff, let edits, let writtenContent, let revisionId, _):
             activeFilePath = path
-            activeProjectId = project ?? app.locate(path)?.project.id ?? app.activeProjectId
+            activeProjectId = project ?? app.locate(path)?.project.id ?? (path.hasPrefix("/") ? Project.computerId : nil)
             isReconstructed = true
             await loadAndAnimateEdit(
                 projectId: activeProjectId,
@@ -346,7 +346,7 @@ struct LiveCodeEditorView: View {
         isLoading = true
         defer { isLoading = false }
         guard let text = await fetchFileText(projectId: projectId, path: path) else {
-            errorMessage = "File not available in the active project."
+            errorMessage = "The file could not be opened."
             return
         }
         guard !Task.isCancelled else { return }
@@ -529,6 +529,10 @@ struct LiveCodeEditorView: View {
                let text = f.text {
                 return text
             }
+        }
+        if path.hasPrefix("/"), let rel = Project.computer.relative(path) {
+            return (try? await app.client.get("/api/projects/\(Project.computerId.pathSegment)/file",
+                                              ["path": rel], as: FileContent.self))?.text
         }
         if let pid = projectId {
             let rel = resolveRelativePath(path, projectId: pid)

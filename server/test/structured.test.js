@@ -44,7 +44,10 @@ async function setupServer() {
         ] } });
         send({ type: "control_request", request_id: "req_1", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "npm test" }, description: "Run tests" } });
       } else if (m.type === "control_response" && m.response?.request_id === "req_1") {
-        send({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "On branch main", is_error: false }] } });
+        send({ type: "user", message: { role: "user", content: [
+          { type: "tool_result", tool_use_id: "t1", content: "File updated", is_error: false },
+          { type: "tool_result", tool_use_id: "t2", content: "On branch main", is_error: false },
+        ] } });
         send({ type: "result", is_error: false, duration_ms: 1200, result: "All done!" });
       }
     });

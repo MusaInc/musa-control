@@ -27,6 +27,7 @@ const TEST_CMD_RE = /\b(?:pytest|jest|vitest|mocha|cargo\s+test|go\s+test|npm\s+
 const PREVIEW_CMD_RE = /\b(?:http\.server|npm\s+run\s+(?:dev|start|preview|serve)|vite(?:\s|$)|next\s+dev|serve\s+-|python3?\s+-m\s+http|live-server)\b/i;
 const GUI_CMD_RE = /\b(?:blender|chromium|google-chrome|firefox|godot|gimp|inkscape|xdotool|xvfb-run|playwright)\b|DISPLAY=:\d+/i;
 const BROWSER_TOOL_RE = /chrome|playwright|browser|computer|screenshot|puppeteer|cdp|blender|desktop/i;
+const FILE_EDIT_TOOLS = /^(Edit|MultiEdit|Write|NotebookEdit)$/;
 const SEARCH_TOOL_RE = /^(?:Grep|Glob|LS|Find|Search|grep_search|find_by_name|search_file_content|list_directory|ripgrep)$/i;
 
 function guiAppOf(cmd) {
@@ -364,7 +365,7 @@ export class ClaudeStructuredRunner {
             { via: "generated", cwd: this.cwd, candidate: true }).forEach(this.onEvent);
         } else if (b.type === "tool_use") {
           this.toolCalls.set(b.id, { name: b.name, input: b.input || {} });
-          this._emitToolUse(b);
+          if (!FILE_EDIT_TOOLS.test(b.name)) this._emitToolUse(b);
         }
       }
       return;
@@ -380,6 +381,7 @@ export class ClaudeStructuredRunner {
 
     // Turn complete
     if (msg.type === "result") {
+      this.toolCalls.clear();
       this.working = false;
       const durationMs = msg.duration_ms || (this.turnStartedAt ? Date.now() - this.turnStartedAt : 0);
       this.onState?.({ turn: "idle" });
@@ -414,10 +416,10 @@ export class ClaudeStructuredRunner {
         kind: isGit ? "agent.git" : "agent.command",
         key: `tu:${b.id}`,
         title: inp.description || cmd.slice(0, 160),
-        detail: { command: cmd, description: inp.description || "", toolUseId: b.id, isGit, ...(guiApp ? { guiApp } : {}) },
+        detail: { command: cmd, description: inp.description || "", commandRef: b.id, toolUseId: b.id, isGit, ...(guiApp ? { guiApp } : {}) },
         follow: followForCommand(cmd),
       });
-    } else if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(name)) {
+    } else if (FILE_EDIT_TOOLS.test(name)) {
       const filePath = inp.file_path || inp.notebook_path || "";
       let diff = null;
       let edits = null;
@@ -488,6 +490,8 @@ export class ClaudeStructuredRunner {
 
   _emitToolResult(b) {
     const call = this.toolCalls.get(b.tool_use_id);
+    this.toolCalls.delete(b.tool_use_id);
+    if (call && FILE_EDIT_TOOLS.test(call.name) && !b.is_error) this._emitToolUse({ ...call, id: b.tool_use_id });
     const outText = typeof b.content === "string"
       ? b.content
       : Array.isArray(b.content)
@@ -505,7 +509,7 @@ export class ClaudeStructuredRunner {
         kind,
         key: `tr:${b.tool_use_id}`,
         title: call.input?.description || cmd.slice(0, 160),
-        detail: { command: cmd, output: clip(outText, 12000), ok: !b.is_error, toolUseId: b.tool_use_id, commandRef: b.tool_use_id },
+        detail: { command: cmd, cwd: call.input?.cwd || this.cwd, output: clip(outText, 12000), ok: !b.is_error, test: isTest, isGit: GIT_CMD_RE.test(cmd), toolUseId: b.tool_use_id, commandRef: b.tool_use_id },
         follow: isTest ? { view: "tests" } : { view: "terminal" },
       });
     }
@@ -738,7 +742,7 @@ export class CodexStructuredRunner {
           kind: isGit ? "agent.git" : "agent.command",
           key: `cs:${it.id}`,
           title: cmd.slice(0, 160),
-          detail: { command: cmd, cwd: it.cwd, itemId: it.id, isGit, ...(guiApp ? { guiApp } : {}) },
+          detail: { command: cmd, cwd: it.cwd, itemId: it.id, commandRef: it.id, isGit, ...(guiApp ? { guiApp } : {}) },
           follow: followForCommand(cmd),
         });
       }
@@ -774,17 +778,19 @@ export class CodexStructuredRunner {
     } else if (it.type === "commandExecution") {
       const cmd = Array.isArray(it.command) ? it.command.join(" ") : String(it.command || "");
       const out = it.aggregatedOutput || it.aggregated_output || "";
-      const ok = (it.exitCode ?? it.exit_code ?? 0) === 0;
+      const exitCode = it.exitCode ?? it.exit_code ?? null;
+      const ok = exitCode != null ? exitCode === 0 : it.status === "completed" ? true : it.status === "failed" || it.status === "declined" ? false : null;
       const isTest = TEST_CMD_RE.test(cmd);
       commandImageEvents(ok ? cmd : "", out, `img:${it.id}`, null, it.cwd || this.cwd, it.id).forEach(this.onEvent);
       this.onEvent({
-        kind: !ok ? "agent.command_failed" : isTest ? "agent.test" : "agent.command_done",
+        kind: ok === false ? "agent.command_failed" : isTest ? "agent.test" : "agent.command_done",
         key: `cdone:${it.id || ++this.seq}`,
         title: cmd.slice(0, 160),
-        detail: { command: cmd, cwd: it.cwd || this.cwd, durationMs: it.durationMs ?? it.duration_ms, output: clip(out, 12000), exitCode: it.exitCode ?? it.exit_code, ok, itemId: it.id, commandRef: it.id },
+        detail: { command: cmd, cwd: it.cwd || this.cwd, durationMs: it.durationMs ?? it.duration_ms, output: clip(out, 12000), exitCode, ok, test: isTest, isGit: GIT_CMD_RE.test(cmd), itemId: it.id, commandRef: it.id },
         follow: isTest ? { view: "tests" } : { view: "terminal" },
       });
     } else if (it.type === "fileChange" && it.changes) {
+      if (it.status && it.status !== "completed") return;
       const entries = Array.isArray(it.changes) ? it.changes.map((c) => [c.path, c]) : Object.entries(it.changes);
       for (const [filePath, info] of entries) {
         const diff = info?.diff || info?.unified_diff || null;
@@ -1116,7 +1122,7 @@ export class AgyStructuredRunner {
               text, `img:${u.toolCallId}`, null, this.cwd, u.toolCallId).forEach(this.onEvent);
           }
           const diffBlock = Array.isArray(u.content) ? u.content.find((c) => c.type === "diff") : null;
-          if (diffBlock?.path) {
+          if (diffBlock?.path && u.status === "completed") {
             const oldT = diffBlock.oldText || "";
             const newT = diffBlock.newText || "";
             const diff = unifiedDiff(oldT, newT, { path: path.basename(diffBlock.path) });
@@ -1131,7 +1137,7 @@ export class AgyStructuredRunner {
           } else {
             const isExec = toolKind === "execute";
             this.onEvent({
-              kind: u.status === "failed" ? "agent.command_failed" : isExec ? "agent.command_done" : "agent.tool",
+              kind: isExec ? (u.status === "failed" ? "agent.command_failed" : "agent.command_done") : "agent.tool",
               key: `tc:${u.toolCallId}:${u.status}`,
               title,
               detail: { tool: title, command: isExec ? title : null, commandRef: u.toolCallId, output: clip(text, 8000), ok: u.status !== "failed", path: locPath },

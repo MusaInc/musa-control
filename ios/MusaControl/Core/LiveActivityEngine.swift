@@ -57,7 +57,7 @@ enum PlaybackOrigin: String, Equatable, Hashable {
     }
 }
 
-enum PlaybackSpeed: String, CaseIterable, Identifiable, Equatable {
+enum PlaybackSpeed: String, CaseIterable, Identifiable, Equatable, Codable {
     case slow
     case normal
     case fast
@@ -122,18 +122,20 @@ struct LiveAction: Identifiable, Equatable {
 }
 
 private extension LiveAction {
+    var commandReference: String? {
+        let detail = sourceEvent?.detail
+        return detail?["commandRef"]?.string ?? detail?["itemId"]?.string ?? detail?["toolUseId"]?.string
+    }
+
     func canReplaceQueued(_ previous: LiveAction) -> Bool {
         guard sessionId == previous.sessionId, projectId == previous.projectId,
               abs(ts - previous.ts) <= 5_000 else { return false }
         switch (previous.payload, payload) {
         case let (.openFile(_, a, _, _), .openFile(_, b, _, _)),
-             let (.openFile(_, a, _, _), .editFile(_, b, _, _, _, _, _)),
-             let (.editFile(_, a, _, _, _, _, _), .editFile(_, b, _, _, _, _, _)):
+             let (.openFile(_, a, _, _), .editFile(_, b, _, _, _, _, _)):
             return a == b
         case let (.runCommand(_, a, _, _, _, _, _, _, true), .runCommand(_, b, _, _, _, _, _, _, false)):
-            return a == b
-        case let (.showImage(_, a?, _, _, _), .showImage(_, b?, _, _, _)):
-            return a == b
+            return a == b && commandReference != nil && commandReference == previous.commandReference
         default:
             return false
         }
@@ -163,6 +165,7 @@ struct LiveTerminalEntry: Identifiable, Equatable {
     var cwd: String? = nil
     var resultEventId: Int? = nil
     var durationMs: Double? = nil
+    var commandReference: String? = nil
     let startedAt: Double
     var origin: PlaybackOrigin
 }
@@ -215,7 +218,9 @@ enum LiveActivityInterpreter {
         let followView = ev.follow?["view"]?.string
         let detail = ev.detail
 
-        switch ev.kind {
+        let isTestStart = ev.kind == "agent.test" && detail?["output"]?.string == nil
+            && detail?["ok"]?.bool == nil && detail?["exitCode"]?.int == nil
+        switch isTestStart ? "agent.command" : ev.kind {
         case "agent.read":
             guard let path = detail?["path"]?.string ?? ev.follow?["path"]?.string, !path.isEmpty else { return nil }
             let startLine = detail?["startLine"]?.int
@@ -237,7 +242,6 @@ enum LiveActivityInterpreter {
 
         case "agent.edit", "file.changed":
             guard let path = detail?["path"]?.string ?? ev.follow?["path"]?.string, !path.isEmpty else { return nil }
-            if detail?["large"]?.bool == true { return nil }
             let diff = detail?["diff"]?.string
             var edits: [EditPair] = []
             for item in detail?["edits"]?.array ?? [] {
@@ -306,7 +310,7 @@ enum LiveActivityInterpreter {
                 )
             }
             let isGit = ev.kind == "agent.git" || detail?["isGit"]?.bool == true
-            let isTest = followView == "tests"
+            let isTest = ev.kind == "agent.test" || followView == "tests"
             let desc = detail?["description"]?.string
             let output = detail?["output"]?.string
             let ok = detail?["ok"]?.bool
@@ -341,9 +345,10 @@ enum LiveActivityInterpreter {
         case "terminal.command", "agent.command_done", "agent.command_failed", "agent.test":
             let cmd = detail?["command"]?.string ?? ev.title
             let output = detail?["output"]?.string ?? ""
-            let isTest = ev.kind == "agent.test" || detail?["test"]?.bool == true
-            let ok = ev.kind == "agent.command_failed" ? false : (detail?["ok"]?.bool ?? true)
             let exitCode = detail?["exitCode"]?.int
+            let isTest = ev.kind == "agent.test" || detail?["test"]?.bool == true || followView == "tests"
+            let isGit = detail?["isGit"]?.bool == true
+            let ok: Bool? = ev.kind == "agent.command_failed" ? false : (detail?["ok"]?.bool ?? exitCode.map { $0 == 0 })
             return LiveAction(
                 id: ev.stableId,
                 ts: ev.ts,
@@ -352,14 +357,14 @@ enum LiveActivityInterpreter {
                 projectId: ev.project,
                 surface: .terminal,
                 origin: .reconstructed,
-                title: isTest ? (ok ? "Tests passed" : "Tests failed") : (ok ? "Command finished" : "Command failed"),
+                title: isTest ? (ok == false ? "Tests failed" : ok == true ? "Tests passed" : "Tests finished") : (ok == false ? "Command failed" : "Command finished"),
                 subtitle: String(cmd.prefix(100)),
                 payload: .runCommand(
                     sessionId: ev.session,
                     command: cmd,
                     description: nil,
                     isTest: isTest,
-                    isGit: false,
+                    isGit: isGit,
                     output: output,
                     ok: ok,
                     exitCode: exitCode,
@@ -765,6 +770,7 @@ final class LiveActivityEngine {
     var currentAction: LiveAction? = nil
     var reviewingHistory = false
     var activeSurface: LiveSurface = .codeEditor
+    private(set) var codeAction: LiveAction?
     var history: [LiveAction] = []
     var historyIndex: Int = -1
     var pendingQueue: [LiveAction] = []
@@ -794,6 +800,7 @@ final class LiveActivityEngine {
     /// desktop falls) instead of cutting each other off. The dwell timer always
     /// advances the queue, whichever app is in front.
     @ObservationIgnored private var advanceTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var unclaimedOutput: [String: String] = [:]
     @ObservationIgnored private(set) var isPresenting = false
 
     var queuedCount: Int { pendingQueue.count }
@@ -840,7 +847,7 @@ final class LiveActivityEngine {
         if history.count > maxHistory {
             let overflow = history.count - maxHistory
             history.removeFirst(overflow)
-            historyIndex = max(0, historyIndex - overflow)
+            historyIndex = max(-1, historyIndex - overflow)
         }
 
         // If paused or user is inspecting older history, queue without disrupting the screen
@@ -872,28 +879,29 @@ final class LiveActivityEngine {
     }
 
     /// Streams genuine live command output into the active terminal entry.
-    func ingestCommandDelta(sessionId: String, delta: String) {
+    func ingestCommandDelta(sessionId: String, reference: String?, delta: String) {
         if let active = activeSessionId, active != sessionId { return }
-        if let idx = terminalEntries.lastIndex(where: { $0.isRunning }) {
+        let running = terminalEntries.indices.filter { terminalEntries[$0].isRunning }
+        let index: Int?
+        if let reference {
+            index = running.last { terminalEntries[$0].commandReference == reference }
+        } else {
+            index = running.count == 1 ? running.first : nil
+        }
+        if let idx = index {
             let combined = terminalEntries[idx].output + delta
             terminalEntries[idx].output = combined.count > 24_000 ? String(combined.suffix(24_000)) : combined
             terminalEntries[idx].origin = .liveStream
-        } else {
-            let entry = LiveTerminalEntry(
-                id: "live-\(sessionId)-\(Int(Date().timeIntervalSince1970))",
-                command: "Live command output",
-                description: nil,
-                output: String(delta.suffix(24_000)),
-                isRunning: true,
-                isTest: false,
-                isGit: false,
-                ok: nil,
-                exitCode: nil,
-                startedAt: Date().timeIntervalSince1970 * 1000,
-                origin: .liveStream
-            )
-            appendTerminalEntry(entry)
+        } else if let reference, unclaimedOutput[reference] != nil || unclaimedOutput.count < maxTerminalEntries {
+            unclaimedOutput[reference] = String(((unclaimedOutput[reference] ?? "") + delta).suffix(24_000))
         }
+    }
+
+    func finishRunningCommands() {
+        for index in terminalEntries.indices where terminalEntries[index].isRunning {
+            terminalEntries[index].isRunning = false
+        }
+        unclaimedOutput.removeAll()
     }
 
     /// Seeds the stage when switching to an existing agent session.
@@ -908,33 +916,38 @@ final class LiveActivityEngine {
             pendingQueue = []
             openFiles = []
             terminalEntries = []
+            unclaimedOutput.removeAll()
             activeTerminalEntryId = nil
             sessionImages = []
             activeImageId = nil
             previousImageId = nil
             webVisits = []
             currentAction = nil
+            codeAction = nil
             pinnedSurface = nil
             pinnedFilePath = nil
         }
 
-        let interpreted = events.compactMap { LiveActivityInterpreter.interpret($0, projects: projects, agentName: agentName) }
-        guard !interpreted.isEmpty else { return }
+        let liveHistory = history
+        let liveIDs = Set(liveHistory.map(\.id))
+        let earlier = events
+            .filter { sessionId == nil || $0.session == sessionId }
+            .compactMap { LiveActivityInterpreter.interpret($0, projects: projects, agentName: agentName) }
+            .filter { !liveIDs.contains($0.id) && $0.ts <= (liveHistory.first?.ts ?? .infinity) }
+        guard !earlier.isEmpty else { return }
 
-        var seenIds = Set(history.map(\.id))
-        for action in interpreted where !seenIds.contains(action.id) {
-            seenIds.insert(action.id)
-            recordSurfaceArtifacts(for: action)
-            history.append(action)
+        let selected = currentAction?.id
+        history = Array((earlier + liveHistory).suffix(maxHistory))
+        // A live event can arrive while the history request is in flight.
+        // Preserve the live surface state in that case.
+        if liveHistory.isEmpty {
+            history.forEach { recordSurfaceArtifacts(for: $0) }
+            codeAction = history.last { $0.surface == .codeEditor || $0.surface == .codeSearch }
         }
-        if history.count > maxHistory {
-            history.removeFirst(history.count - maxHistory)
-        }
-        if currentAction == nil || (isFollowing && !isPaused && switched) {
-            if let last = history.last {
-                historyIndex = history.count - 1
-                applyPresentation(last, navigate: false)
-            }
+        historyIndex = selected.flatMap { id in history.firstIndex { $0.id == id } } ?? -1
+        if currentAction == nil, let last = history.last {
+            historyIndex = history.count - 1
+            applyPresentation(last, navigate: false)
         }
     }
 
@@ -966,13 +979,18 @@ final class LiveActivityEngine {
 
     func catchUpInstantly() {
         stopReplay()
+        advanceTask?.cancel()
+        isPresenting = false
         pendingQueue.removeAll()
         isPaused = false
         isFollowing = true
         pinnedSurface = nil
         pinnedFilePath = nil
         if let last = history.last {
-            present(last, jumpToEnd: true)
+            historyIndex = history.count - 1
+            isJumpingToLive = true
+            applyPresentation(last)
+            isJumpingToLive = false
         }
     }
 
@@ -1157,16 +1175,15 @@ final class LiveActivityEngine {
         }
     }
 
-    private func present(_ action: LiveAction, jumpToEnd: Bool = false) {
+    @ObservationIgnored private(set) var isJumpingToLive = false
+
+    private func present(_ action: LiveAction) {
         if let idx = history.lastIndex(where: { $0.id == action.id }) {
             historyIndex = idx
         } else {
             historyIndex = max(0, history.count - 1)
         }
         applyPresentation(action)
-        if jumpToEnd {
-            playbackTick &+= 1
-        }
         scheduleAdvance(after: Self.dwellSeconds(for: action) * ActivityDirector.dwellScale(for: action) / effectiveSpeedMultiplier)
     }
 
@@ -1180,8 +1197,13 @@ final class LiveActivityEngine {
         currentAction = action
         activeSurface = action.surface
         switch action.payload {
+        case .openFile, .editFile, .searchCode:
+            codeAction = action
         case .showImage, .showVisual:
-            if sessionImages.contains(where: { $0.id == action.id }) { activeImageId = action.id }
+            if activeImageId != action.id, sessionImages.contains(where: { $0.id == action.id }) {
+                previousImageId = activeImageId
+                activeImageId = action.id
+            }
         case .runCommand:
             if let entry = terminalEntries.last(where: { $0.id == action.id || ($0.resultEventId != nil && $0.resultEventId == action.sourceEvent?.id) }) {
                 activeTerminalEntryId = entry.id
@@ -1198,11 +1220,18 @@ final class LiveActivityEngine {
             upsertOpenFile(projectId: project, path: path, label: "Read", ts: action.ts)
 
         case .editFile(let project, let path, _, _, _, _, let changeType):
-            let label = (changeType == "add" || changeType == "write" || changeType == "Write") ? "Wrote" : "Edited"
+            let label = changeType == "delete" ? "Deleted" : (["add", "write", "Write"].contains(changeType) ? "Wrote" : "Edited")
             upsertOpenFile(projectId: project, path: path, label: label, ts: action.ts)
 
         case .runCommand(_, let cmd, let desc, let isTest, let isGit, let output, let ok, let exitCode, let isRunning):
-            if !isRunning, let idx = terminalEntries.lastIndex(where: { $0.command == cmd && $0.isRunning }) {
+            let reference = action.commandReference
+            let buffered = reference.flatMap { unclaimedOutput.removeValue(forKey: $0) }
+            let match = terminalEntries.lastIndex {
+                guard $0.isRunning else { return false }
+                if let reference { return $0.commandReference == reference }
+                return $0.command == cmd && $0.commandReference == nil
+            }
+            if !isRunning, let idx = match {
                 terminalEntries[idx].isRunning = false
                 if let output, !output.isEmpty { terminalEntries[idx].output = output }
                 terminalEntries[idx].resultEventId = action.sourceEvent?.id
@@ -1211,13 +1240,12 @@ final class LiveActivityEngine {
                 terminalEntries[idx].ok = ok
                 terminalEntries[idx].exitCode = exitCode
                 terminalEntries[idx].imageCommand = action.sourceEvent?.imageCommand ?? terminalEntries[idx].imageCommand
-                if isFollowing { activeTerminalEntryId = terminalEntries[idx].id }
             } else {
                 let entry = LiveTerminalEntry(
                     id: action.id,
                     command: cmd,
                     description: desc,
-                    output: output ?? "",
+                    output: (output?.isEmpty == false ? output : buffered) ?? "",
                     isRunning: isRunning,
                     isTest: isTest,
                     isGit: isGit,
@@ -1225,7 +1253,7 @@ final class LiveActivityEngine {
                     exitCode: exitCode,
                     imageCommand: action.sourceEvent?.imageCommand,
                     cwd: action.sourceEvent?.detail?["cwd"]?.string, resultEventId: action.sourceEvent?.id, durationMs: action.sourceEvent?.detail?["durationMs"]?.number,
-                    startedAt: action.ts,
+                    commandReference: reference, startedAt: action.ts,
                     origin: action.origin
                 )
                 appendTerminalEntry(entry)
@@ -1289,22 +1317,19 @@ final class LiveActivityEngine {
         } else {
             terminalEntries.append(entry)
             if terminalEntries.count > maxTerminalEntries {
-                terminalEntries.removeFirst(terminalEntries.count - maxTerminalEntries)
+                terminalEntries.remove(at: terminalEntries.firstIndex(where: { !$0.isRunning }) ?? 0)
             }
         }
-        if isFollowing || activeTerminalEntryId == nil { activeTerminalEntryId = entry.id }
+        if activeTerminalEntryId == nil { activeTerminalEntryId = entry.id }
     }
 
     private func appendImageItem(_ item: LiveImageItem) {
-        if let existing = activeImageId, existing != item.id {
-            previousImageId = existing
-        }
         if !sessionImages.contains(where: { $0.id == item.id }) {
             sessionImages.append(item)
             if sessionImages.count > maxImages {
                 sessionImages.removeFirst(sessionImages.count - maxImages)
             }
         }
-        if isFollowing || activeImageId == nil { activeImageId = item.id }
+        if activeImageId == nil { activeImageId = item.id }
     }
 }

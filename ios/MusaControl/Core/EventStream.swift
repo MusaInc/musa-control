@@ -39,6 +39,7 @@ final class EventStream {
     private(set) var lastId: String?
     var onEvent: ((TimelineEvent) -> Void)?
     var onState: ((State) -> Void)?
+    var onCheckpoint: ((String) -> Void)?
 
     init(client: GatewayClient, lastId: String? = nil) { self.client = client; self.lastId = lastId }
 
@@ -83,7 +84,10 @@ final class EventStream {
     }
 
     private func handle(_ msg: SSEParser.Message) {
-        if let id = msg.id { lastId = id }
+        if let id = msg.id, id != lastId {
+            lastId = id
+            onCheckpoint?(id)
+        }
         guard msg.event != "hello", let data = msg.data.data(using: .utf8),
               let ev = try? JSONDecoder().decode(TimelineEvent.self, from: data) else { return }
         onEvent?(ev)

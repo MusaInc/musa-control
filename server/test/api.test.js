@@ -76,6 +76,40 @@ test("pairs with the workspace password and the token works (also under /control
   assert.equal((await api("GET", "/control/api/me")).status, 200);
 });
 
+test("event reconnect delivers more than 1000 missed operations in order before live delivery", async () => {
+  const session = "codex:reconnect-regression";
+  const checkpoint = app.events.emit({ kind: "test.checkpoint", session });
+  const expected = Array.from({ length: 1_025 }, (_, index) =>
+    app.events.emit({ kind: "test.reconnect", title: String(index), session }).id);
+  const response = await fetch(`${base}/api/events?session=${session}`, {
+    headers: { Authorization: `Bearer ${token}`, "Last-Event-ID": String(checkpoint.id) },
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(response.status, 200);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  const seen = [];
+  let buffer = "";
+  let live;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false);
+      buffer += value;
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop();
+      for (const frame of frames) {
+        if (frame.includes("event: hello")) {
+          live = app.events.emit({ kind: "test.reconnect", title: "live", session }).id;
+        } else if (frame.includes("event: test.reconnect")) {
+          seen.push(JSON.parse(frame.split("\n").find(line => line.startsWith("data: ")).slice(6)).id);
+        }
+      }
+      if (live && seen.includes(live)) break;
+    }
+    assert.deepEqual(seen, [...expected, live]);
+  } finally { await reader.cancel(); }
+});
+
 test("automation requires authentication and only queues registered tools with validated inputs", async () => {
   const endpoint = "/api/automation";
   assert.equal((await api("GET", endpoint + "/catalog", null, { tok: null })).status, 401);
@@ -338,7 +372,10 @@ test("agent transcripts become sessions and timeline events", async () => {
   const lines = [
     { type: "user", uuid: "u1", sessionId: sid, cwd: proj, timestamp: new Date().toISOString(), message: { role: "user", content: "Add a b export" } },
     { type: "assistant", uuid: "a1", sessionId: sid, cwd: proj, timestamp: new Date().toISOString(), message: { model: "claude-opus-5-5", content: [{ type: "tool_use", id: "t1", name: "Edit", input: { file_path: path.join(proj, "src/app.js"), old_string: "a", new_string: "b" } }, { type: "tool_use", id: "t2", name: "Bash", input: { command: "npm test" } }] } },
-    { type: "user", uuid: "u2", sessionId: sid, cwd: proj, timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "1 failing", is_error: true }] } },
+    { type: "user", uuid: "u2", sessionId: sid, cwd: proj, timestamp: new Date().toISOString(), message: { role: "user", content: [
+      { type: "tool_result", tool_use_id: "t1", content: "File updated", is_error: false },
+      { type: "tool_result", tool_use_id: "t2", content: "1 failing", is_error: true },
+    ] } },
     { type: "system", subtype: "turn_duration", uuid: "s1", sessionId: sid, durationMs: 45000, timestamp: new Date().toISOString() },
   ];
   fs.writeFileSync(path.join(dir, `${sid}.jsonl`), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");

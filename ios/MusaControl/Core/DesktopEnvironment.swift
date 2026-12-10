@@ -258,6 +258,7 @@ final class DesktopBrowserState {
 final class AgentDesktopTab: Identifiable {
     let id: String
     let sessionId: String
+    var ownsSession: Bool
     var customTitle: String?
     var projectId: String?
     var agentType: String
@@ -336,11 +337,13 @@ final class AgentDesktopTab: Identifiable {
         agentType: String,
         model: String? = nil,
         customTitle: String? = nil,
-        wallpaper: DesktopWallpaper = .studioAurora
+        wallpaper: DesktopWallpaper = .studioAurora,
+        ownsSession: Bool = false
     ) {
         self.files = FilesState(storageKey: MachineStore.scoped("desktop.files." + sessionId, MachineStore.activeId))
         self.id = sessionId
         self.sessionId = sessionId
+        self.ownsSession = ownsSession
         self.projectId = projectId
         self.agentType = agentType
         self.model = model
@@ -630,19 +633,20 @@ final class AgentDesktopTab: Identifiable {
         if let pinned = engine.pinnedSurface, DesktopAppKind.forSurface(pinned) != target { return }
         mouseTask?.cancel()
         mouse.isClicking = false
-        let animated = isVisible && !engine.reduceMotion && engine.effectiveSpeedMultiplier < 50
+        let animated = isVisible && !engine.isJumpingToLive && !engine.reduceMotion && engine.effectiveSpeedMultiplier < 50
         let opening = windows[target]?.isOpen != true || windows[target]?.isMinimized != false
-        let changed = cue.bringForward && (focusedApp != target || opening)
+        let mayFocus = cue.bringForward || engine.isJumpingToLive
+        let changed = mayFocus && (focusedApp != target || opening)
         let arranging = cue.arrangement != nil && canAutoArrange && !DesktopDebug.noDirectorLayout
-        if changed || arranging || opening {
+        if changed || arranging {
             withAnimation(animated ? .spring(response: 0.42, dampingFraction: 0.86) : nil) {
-                if changed || opening { openApp(target, userInitiated: false) }
+                if changed { openApp(target, userInitiated: false) }
                 if arranging, let arrangement = cue.arrangement { applyArrangement(arrangement) }
             }
         }
         // This is a local focus guide, not remote pointer telemetry. Remote
         // desktops already carry their own cursor in the observed stream.
-        mouse.isVisible = animated && target != .remoteDesktop && fullscreenApp == nil
+        mouse.isVisible = animated && !opening && (focusedApp == target || changed) && target != .remoteDesktop && fullscreenApp == nil
         guard mouse.isVisible, let rect = windows[target]?.normalizedRect else { return }
         let dest = targetPoint(inside: rect, for: action)
         travelPointer(to: dest, style: cursorStyle(for: action), label: action.title, click: changed || arranging)
@@ -735,14 +739,15 @@ final class AgentDesktopTab: Identifiable {
         let wins = windows.values.sorted { $0.id.rawValue < $1.id.rawValue }.map {
             "\($0.id.rawValue):\($0.isOpen ? 1 : 0)\($0.isMinimized ? 1 : 0)\($0.isMaximized ? 1 : 0)\($0.pinned ? 1 : 0):\(Int($0.normalizedRect.minX * 1000)),\(Int($0.normalizedRect.minY * 1000)),\(Int($0.normalizedRect.width * 1000)),\(Int($0.normalizedRect.height * 1000))"
         }
-        return ([wallpaper.rawValue, customTitle ?? "", focusedApp?.rawValue ?? ""] + wins).joined(separator: "|")
+        return ([wallpaper.rawValue, customTitle ?? "", focusedApp?.rawValue ?? "", autoArrange ? "1" : "0", engine.speed.rawValue] + wins).joined(separator: "|")
     }
 
     var snapshot: SavedDesktopTab {
         SavedDesktopTab(
             sessionId: sessionId, projectId: projectId, agentType: agentType, model: model,
             customTitle: customTitle, wallpaper: wallpaper,
-            windows: Array(windows.values), focusedApp: focusedApp
+            windows: Array(windows.values), focusedApp: focusedApp, ownsSession: ownsSession,
+            autoArrange: autoArrange, playbackSpeed: engine.speed
         )
     }
 
@@ -754,6 +759,9 @@ final class AgentDesktopTab: Identifiable {
             topZ = max(topZ, (saved.windows.map(\.zIndex).max() ?? 10) + 1)
         }
         focusedApp = saved.focusedApp ?? focusedApp
+        ownsSession = ownsSession || saved.ownsSession == true
+        autoArrange = saved.autoArrange ?? autoArrange
+        engine.speed = saved.playbackSpeed ?? engine.speed
         // A layout saved on another orientation or screen comes back on-screen.
         fitWindowsToArea()
     }
@@ -792,6 +800,9 @@ struct SavedDesktopTab: Codable, Equatable {
     let wallpaper: DesktopWallpaper
     let windows: [DesktopWindowState]
     let focusedApp: DesktopAppKind?
+    let ownsSession: Bool?
+    let autoArrange: Bool?
+    let playbackSpeed: PlaybackSpeed?
 }
 
 // MARK: - Multi-Agent Chrome Tab Store
@@ -841,6 +852,7 @@ final class DesktopTabStore {
         if let existing = tabs.first(where: { $0.sessionId == agent.id }) {
             existing.projectId = agent.project ?? existing.projectId
             existing.model = agent.model ?? existing.model
+            if agent.managed != nil { existing.ownsSession = true }
             activeTabId = existing.id
             return existing
         }
@@ -851,7 +863,7 @@ final class DesktopTabStore {
             agentType: agent.agent,
             model: agent.model,
             customTitle: agent.customTitle,
-            wallpaper: defaultWall
+            wallpaper: defaultWall, ownsSession: agent.managed != nil
         )
         tabs.append(tab)
         activeTabId = tab.id
@@ -869,12 +881,11 @@ final class DesktopTabStore {
                 let tab = openOrSelectTab(for: a, wallpaper: s.wallpaper)
                 tab.restore(from: s)
             }
-            if !tabs.isEmpty {
-                activeTabId = tabs.contains(where: { $0.id == saved.active }) ? saved.active : tabs.first?.id
-                persist()
-                return
-            }
+            activeTabId = tabs.contains(where: { $0.id == saved.active }) ? saved.active : tabs.first?.id
+            persist()
+            return
         }
+        let firstLoad = !restored
         restored = true
         guard tabs.isEmpty else {
             // Update metadata on existing tabs
@@ -882,10 +893,12 @@ final class DesktopTabStore {
                 if let a = agents.first(where: { $0.id == tab.sessionId }) {
                     tab.projectId = a.project ?? tab.projectId
                     tab.model = a.model ?? tab.model
+                    if a.managed != nil { tab.ownsSession = true }
                 }
             }
             return
         }
+        guard firstLoad || loadSaved() == nil else { return }
         let live = agents.filter { $0.isLive && !$0.isArchived }
         if !live.isEmpty {
             for a in live.prefix(5) {
@@ -949,11 +962,5 @@ final class DesktopTabStore {
             return
         }
 
-    }
-
-    func ingestCommandDelta(sessionId: String, delta: String) {
-        if let tab = tabs.first(where: { $0.sessionId == sessionId }) {
-            tab.engine.ingestCommandDelta(sessionId: sessionId, delta: delta)
-        }
     }
 }

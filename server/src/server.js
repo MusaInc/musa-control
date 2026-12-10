@@ -5,6 +5,7 @@ import { pipeline } from "node:stream/promises";
 import http from "node:http";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { run } from "./exec.js";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -450,25 +451,52 @@ export function createServer(overrides = {}) {
   // ---------- timeline + events ----------
   route("GET", "/api/timeline", ({ q }) => events.query({ project: q.get("project"), session: q.get("session"), kinds: q.get("kinds")?.split(",").filter(Boolean), after: q.get("after"), before: q.get("before"), limit: q.get("limit") || 200 }));
   route("GET", "/api/notifications", ({ q }) => events.query({ notify: true, after: q.get("after") || 0, limit: 50 }));
-  route("GET", "/api/events", ({ req, res, q }) => {
+  route("GET", "/api/events", async ({ req, res, q }) => {
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", "X-Accel-Buffering": "no" });
     const project = q.get("project");
     const session = q.get("session");
-    const since = req.headers["last-event-id"] || q.get("since");
+    const rawSince = req.headers["last-event-id"] || q.get("since");
+    const since = Number(rawSince);
+    const abort = new AbortController();
+    res.once("close", () => abort.abort());
     const send = (e) => {
-      if (project && e.project && e.project !== project) return;
-      if (session && e.session && e.session !== session) return;
-      res.write(`${e.id ? `id: ${e.id}\n` : ""}event: ${e.kind}\ndata: ${JSON.stringify(e)}\n\n`);
+      if (project && e.project && e.project !== project) return true;
+      if (session && e.session && e.session !== session) return true;
+      return res.write(`${e.id ? `id: ${e.id}\n` : ""}event: ${e.kind}\ndata: ${JSON.stringify(e)}\n\n`);
     };
-    if (since) {
-      const replayed = events.query({ after: since, project, session, limit: 1000 });
-      for (const e of replayed) send(e);
-      if (replayed.length >= 1000) res.write(`event: resync\ndata: ${JSON.stringify({ reason: "replay_truncated" })}\n\n`);
+    const latest = events.query({ limit: 1 })[0]?.id ?? 0;
+    let cursor = rawSince != null && Number.isSafeInteger(since) && since >= 0 && since <= latest ? since : latest;
+    const pageSize = 100;
+    try {
+      for (;;) {
+        const page = events.query({ after: String(cursor), project, session, limit: pageSize });
+        if (!page.length) break;
+        for (const e of page) {
+          if (abort.signal.aborted) return;
+          if (!send(e)) await once(res, "drain", { signal: abort.signal });
+          cursor = e.id;
+        }
+        // Yield between pages to keep commands and other sessions responsive.
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    } catch (error) {
+      if (abort.signal.aborted) return;
+      res.destroy(error);
+      return;
     }
-    res.write(`event: hello\ndata: ${JSON.stringify({ time: Date.now(), version: VERSION })}\n\n`);
-    const unsub = events.subscribe(send);
-    const ping = setInterval(() => { if (!auth.authenticate(req)) return res.end(); res.write(`: ping ${Date.now()}\n\n`); }, 5000);
-    req.on("close", () => { unsub(); clearInterval(ping); });
+    if (abort.signal.aborted) return;
+    res.write(`id: ${cursor}\nevent: hello\ndata: ${JSON.stringify({ time: Date.now(), version: VERSION })}\n\n`);
+    const unsub = events.subscribe(e => {
+      // Reconnect from the last delivered ID if a slow reader stops draining.
+      if (res.writableLength > 1024 * 1024) return res.destroy();
+      send(e);
+    });
+    const ping = setInterval(() => {
+      if (!auth.authenticate(req)) return res.end();
+      if (res.writableLength > 1024 * 1024) return res.destroy();
+      res.write(`: ping ${Date.now()}\n\n`);
+    }, 5000);
+    res.once("close", () => { unsub(); clearInterval(ping); });
   });
 
   // ---------- screenshots ----------

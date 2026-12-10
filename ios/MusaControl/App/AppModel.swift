@@ -353,7 +353,9 @@ final class AppModel {
             return
         }
         stream?.stop()
-        let s = EventStream(client: client, lastId: UserDefaults.standard.string(forKey: lastEventKey))
+        let eventKey = lastEventKey
+        let s = EventStream(client: client, lastId: UserDefaults.standard.string(forKey: eventKey))
+        s.onCheckpoint = { UserDefaults.standard.set($0, forKey: eventKey) }
         s.onEvent = { [weak self] ev in self?.receive(ev) }
         s.onState = { [weak self] st in
             let prev = self?.streamState
@@ -400,7 +402,9 @@ final class AppModel {
     }
     func refreshProjects() async { if let p = try? await client.get("/api/projects", as: [Project].self) { projects = p } }
     func refreshAgents() async {
-        if let a = try? await client.get("/api/agents", as: [Agent].self) {
+        let connection = client
+        if let a = try? await connection.get("/api/agents", as: [Agent].self),
+           !Task.isCancelled, connection === client {
             agents = a
             desktopTabs.bootstrapIfNeeded(from: a)
             if focusedAgent == nil, let active = desktopTabs.activeTab {
@@ -439,7 +443,8 @@ final class AppModel {
                 if let d = ev.detail?["delta"]?.string {
                     let next = (streamingCommandOutput[sid] ?? "") + d
                     streamingCommandOutput[sid] = next.count > 12000 ? String(next.suffix(12000)) : next
-                    desktopTabs.ingestCommandDelta(sessionId: sid, delta: d)
+                    let reference = ev.detail?["commandRef"]?.string ?? ev.detail?["itemId"]?.string ?? ev.detail?["toolUseId"]?.string
+                    desktopTabs.tab(for: sid)?.engine.ingestCommandDelta(sessionId: sid, reference: reference, delta: d)
                 }
                 return
             case "agent.message":
@@ -451,16 +456,17 @@ final class AppModel {
                 streamingText[sid] = nil
                 streamingThinking[sid] = nil
                 streamingCommandOutput[sid] = nil
+                desktopTabs.tab(for: sid)?.engine.finishRunningCommands()
             default: break
             }
         }
-        if let id = ev.id { UserDefaults.standard.set(String(id), forKey: lastEventKey) }
         liveEvents.append(ev)
         if liveEvents.count > 600 { liveEvents.removeFirst(liveEvents.count - 600) }
         eventTick &+= 1
         desktopTabs.ingestEvent(ev, projects: projects, agents: agents)
         updateFollow(with: ev)
-        if !fixtures, ev.follow?["view"]?.string == "vnc", desktop.followAgents, !followPaused, !desktop.active {
+        if !fixtures, desktopTabs.activeTab == nil, ev.session == focusedAgent,
+           ev.follow?["view"]?.string == "vnc", desktop.followAgents, !followPaused, !desktop.active {
             desktop.open(client: client, machine: activeMachine?.id, presentation: .full)
         }
         if ev.kind.hasPrefix("agent.approval") || Self.statusKinds.contains(ev.kind) {
@@ -629,7 +635,7 @@ final class AppModel {
             let tab = desktopTabs.openOrSelectTab(for: launched)
             tab.focusWindow(.chat, userInitiated: false)
         } else {
-            let tab = AgentDesktopTab(sessionId: key, projectId: nil, agentType: kind, model: model)
+            let tab = AgentDesktopTab(sessionId: key, projectId: nil, agentType: kind, model: model, ownsSession: true)
             desktopTabs.tabs.append(tab)
             desktopTabs.activeTabId = tab.id
             desktopTabs.persist()
@@ -647,12 +653,16 @@ final class AppModel {
             let alreadyStopped: Bool?
         }
 
-        let result = try await client.send(
-            "POST", "/api/agents/\(tab.sessionId.pathSegment)/end", ["confirm": true], as: EndSessionResult.self
-        )
-        guard result.ok, result.verified == true else {
-            throw GatewayError(status: 409, message: "Session cleanup is pending. Retry closing this tab.", body: nil)
+        let connection = client
+        if tab.ownsSession {
+            let result = try await connection.send(
+                "POST", "/api/agents/\(tab.sessionId.pathSegment)/end", ["confirm": true], as: EndSessionResult.self
+            )
+            guard result.ok, result.verified == true else {
+                throw GatewayError(status: 409, message: "Session cleanup is pending. Retry closing this tab.", body: nil)
+            }
         }
+        guard connection === client, desktopTabs.tab(for: tab.sessionId) === tab else { return }
         TerminalStore.shared.forgetDesktop(tab.sessionId)
         streamingText[tab.sessionId] = nil
         streamingThinking[tab.sessionId] = nil
